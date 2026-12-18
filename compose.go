@@ -205,7 +205,10 @@ const pluginData = "${PLUGIN_DATA}"
 
 func rebase(repo string, s object, legacy bool) error {
 	base := "repos/" + repo
-	expand := func(str string) string { return strings.ReplaceAll(str, pluginRoot, pluginRoot+"/"+base) }
+	expand := strings.NewReplacer(
+		pluginRoot, pluginRoot+"/"+base,
+		pluginData, pluginData+"/"+base,
+	).Replace
 	cwd, ok := s["cwd"].(string)
 	if _, present := s["cwd"]; present && !ok {
 		return fmt.Errorf("invalid cwd")
@@ -218,7 +221,7 @@ func rebase(repo string, s object, legacy bool) error {
 		if sub == "" {
 			sub = "."
 		}
-		s["cwd"] = cwd
+		s["cwd"] = expand(cwd)
 	case cwd == pluginRoot || cwd == "" || cwd == ".":
 		sub = "."
 	case strings.HasPrefix(cwd, pluginRoot+"/"):
@@ -238,6 +241,9 @@ func rebase(repo string, s object, legacy bool) error {
 		s["cwd"] = "./" + filepath.Join(base, sub)
 	}
 	command, _ := s["command"].(string)
+	if strings.Contains(command, pluginData) {
+		return fmt.Errorf("command cannot expand %s", pluginData)
+	}
 	if legacy && strings.HasPrefix(command, pluginRoot+"/") {
 		command = "./" + strings.TrimPrefix(command, pluginRoot+"/")
 		legacy = false

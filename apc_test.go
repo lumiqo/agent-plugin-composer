@@ -271,7 +271,7 @@ func TestRebase(t *testing.T) {
 	}
 	s = object{"command": "tool", "cwd": pluginData + "/logs"}
 	must(t, rebase(rootID, s, false))
-	if s["cwd"] != pluginData+"/logs" {
+	if s["cwd"] != pluginData+"/repos/"+rootID+"/logs" {
 		t.Fatal(s)
 	}
 }
@@ -375,5 +375,43 @@ setup:
 	}
 	if read(t, target+"/keep") != "yes" {
 		t.Fatal("cache miss")
+	}
+}
+
+func TestPluginData(t *testing.T) {
+	servers := object{}
+	for _, id := range []string{rootID, "example.org/other/root"} {
+		n := &node{dir: t.TempDir()}
+		n.Repo = id
+		put(t, n.dir, "mcp.json", fmt.Sprintf(`{"mcpServers":{%q:{
+			"type":"stdio","command":"./run","cwd":"${PLUGIN_DATA}/work",
+			"args":["${PLUGIN_DATA}","--cache=${PLUGIN_DATA}/cache"],
+			"env":{"PATHS":"${PLUGIN_ROOT}:${PLUGIN_DATA}:${PLUGIN_DATA}/tmp"}
+		}}}`, id))
+		put(t, n.dir, ".lumiqo/mcp.json", fmt.Sprintf(`{"mcpServers":{%q:{
+			"command":"node","cwd":"${PLUGIN_DATA}"
+		}}}`, id+"-legacy"))
+		for _, file := range []string{"mcp.json", ".lumiqo/mcp.json"} {
+			must(t, mergeMCP(n, file, servers))
+		}
+		data := pluginData + "/repos/" + id
+		s := servers[id].(object)
+		args := s["args"].([]any)
+		if args[0] != data || args[1] != "--cache="+data+"/cache" ||
+			s["env"].(object)["PATHS"] != pluginRoot+"/repos/"+id+":"+data+":"+data+"/tmp" ||
+			s["cwd"] != data+"/work" || servers[id+"-legacy"].(object)["cwd"] != data ||
+			s["command"] != "./repos/"+id+"/run" {
+			t.Fatal(servers)
+		}
+	}
+	must(t, emit(t.TempDir(), "mcp", object{"mcpServers": servers}))
+	for _, s := range []object{
+		{"command": "node", "cwd": pluginData + "/../other"},
+		{"command": pluginData + "/run"},
+		{"command": "./run", "cwd": pluginData},
+	} {
+		if rebase(rootID, s, true) == nil {
+			t.Fatalf("accepted unsupported legacy server %v", s)
+		}
 	}
 }
