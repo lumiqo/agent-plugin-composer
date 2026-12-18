@@ -189,40 +189,69 @@ func snapshot(src, dst string) error {
 }
 
 func run(args []string) error {
-	if len(args) == 0 || (args[0] != "build" && args[0] != "install") {
-		return fmt.Errorf("usage: apc install|build [flags] [directory or domain/owner/repo]")
+	if len(args) == 0 || (args[0] != "build" && args[0] != "install" && args[0] != "path") {
+		return fmt.Errorf("usage: apc install|build [flags] [directory or domain/owner/repo]\n       apc path [--dest directory] domain/owner/repo")
 	}
 	build := args[0] == "build"
-	home, e := os.UserHomeDir()
-	if e != nil {
+	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
+	var dest string
+	var machine, update bool
+	var version string
+	if !build {
+		flags.StringVar(&dest, "dest", "", "plugins directory (default $XDG_DATA_HOME/apc/plugins)")
+	}
+	if args[0] == "install" {
+		flags.BoolVar(&machine, "json", false, "print installed identity and root as JSON")
+	}
+	if args[0] != "path" {
+		flags.BoolVar(&update, "update", false, "refresh Git refs")
+		flags.StringVar(&version, "version", "HEAD", "remote root ref")
+	}
+	var tag string
+	if build {
+		flags.StringVar(&tag, "tag", "", "image tag")
+	}
+	if e := flags.Parse(args[1:]); e != nil {
 		return e
 	}
-	data := os.Getenv("XDG_DATA_HOME")
-	if data == "" {
-		data = filepath.Join(home, ".local/share")
+	if flags.NArg() > 1 {
+		return fmt.Errorf("expected one root")
+	}
+	if !build && dest == "" {
+		data := os.Getenv("XDG_DATA_HOME")
+		if data == "" {
+			home, e := os.UserHomeDir()
+			if e != nil {
+				return e
+			}
+			data = filepath.Join(home, ".local/share")
+		}
+		dest = filepath.Join(data, "apc/plugins")
+	}
+	if args[0] == "path" {
+		id, e := canonical(flags.Arg(0))
+		if e != nil {
+			return e
+		}
+		target, e := filepath.Abs(filepath.Join(dest, id))
+		if e != nil {
+			return e
+		}
+		info, e := os.Stat(filepath.Join(target, installMarker))
+		if e != nil {
+			return e
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid installation marker for %s", id)
+		}
+		_, e = fmt.Println(target)
+		return e
 	}
 	cache, e := os.UserCacheDir()
 	if e != nil {
 		return e
 	}
 	cache = filepath.Join(cache, "apc")
-	flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	dest := filepath.Join(data, "apc/plugins")
-	if !build {
-		flags.StringVar(&dest, "dest", dest, "plugins directory")
-	}
-	update := flags.Bool("update", false, "refresh Git refs")
-	version := flags.String("version", "HEAD", "remote root ref")
-	var tag string
-	if build {
-		flags.StringVar(&tag, "tag", "", "image tag")
-	}
-	if e = flags.Parse(args[1:]); e != nil {
-		return e
-	}
-	if flags.NArg() > 1 {
-		return fmt.Errorf("expected one root")
-	}
 	if e = os.MkdirAll(cache, 0755); e != nil {
 		return e
 	}
@@ -283,7 +312,7 @@ func run(args []string) error {
 		lockPath = filepath.Join(src, ".lumiqo/apc.lock")
 	}
 	var old lock
-	if b, err := os.ReadFile(lockPath); err == nil && !*update {
+	if b, err := os.ReadFile(lockPath); err == nil && !update {
 		if e = json.Unmarshal(b, &old); e != nil {
 			return fmt.Errorf("invalid lock (use --update): %w", e)
 		}
@@ -302,17 +331,17 @@ func run(args []string) error {
 			return e
 		}
 	} else {
-		if !refName.MatchString(*version) || strings.Contains(*version, "..") {
+		if !refName.MatchString(version) || strings.Contains(version, "..") {
 			return fmt.Errorf("invalid root version")
 		}
-		if len(old.Order) > 0 && old.Order[0].Repo == id && old.Order[0].Ref == *version {
+		if len(old.Order) > 0 && old.Order[0].Repo == id && old.Order[0].Ref == version {
 			r.locked[id] = old.Order[0]
 		}
-		root, e = r.load(requirement{id, *version})
+		root, e = r.load(requirement{id, version})
 		if e != nil {
 			return e
 		}
-		if !*update && r.locked[id].Commit != root.Commit {
+		if !update && r.locked[id].Commit != root.Commit {
 			old = lock{}
 			if b, err := os.ReadFile(filepath.Join(root.dir, ".lumiqo/apc.lock")); err == nil {
 				if e = json.Unmarshal(b, &old); e != nil {
@@ -360,21 +389,30 @@ func run(args []string) error {
 	if build {
 		e = dockerBuild(tmp, src, payload, order, tag, sum)
 	} else {
-		e = install(payload, target, order, sum)
+		e = install(payload, target, order, sum, machine)
 	}
 	if e != nil {
 		return e
 	}
-	if !*update && old.Version == l.Version && old.Input == l.Input && slices.Equal(old.Order, l.Order) {
-		return nil
+	if update || old.Version != l.Version || old.Input != l.Input || !slices.Equal(old.Order, l.Order) {
+		if e = writeJSON(lockPath, l); e != nil {
+			return e
+		}
 	}
-	return writeJSON(lockPath, l)
+	if machine {
+		return json.NewEncoder(os.Stdout).Encode(map[string]string{"identity": id, "root": target})
+	}
+	return nil
 }
 
-func install(payload, target string, order []*node, sum string) (err error) {
-	marker := filepath.Join(target, ".lumiqo/installed")
+const installMarker = ".lumiqo/installed"
+
+func install(payload, target string, order []*node, sum string, machine bool) (err error) {
+	marker := filepath.Join(target, installMarker)
 	if b, e := os.ReadFile(marker); e == nil && bytes.Equal(b, []byte(sum)) {
-		fmt.Println("unchanged", target)
+		if !machine {
+			fmt.Println("unchanged", target)
+		}
 		return nil
 	}
 	parent := filepath.Dir(target)
@@ -421,12 +459,17 @@ func install(payload, target string, order []*node, sum string) (err error) {
 			cmd := exec.Command("/bin/sh", "-ec", line)
 			cmd.Dir = filepath.Join(target, "repos", n.Repo)
 			cmd.Stdout = os.Stdout
+			if machine {
+				cmd.Stdout = os.Stderr
+			}
 			cmd.Stderr = os.Stderr
 			if e := cmd.Run(); e != nil {
 				return fmt.Errorf("%s setup: %w", n.Repo, e)
 			}
 		}
 	}
-	fmt.Println(target)
+	if !machine {
+		fmt.Println(target)
+	}
 	return os.WriteFile(marker, []byte(sum), 0644)
 }

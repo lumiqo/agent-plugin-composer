@@ -41,6 +41,26 @@ Both commands take flags before the optional root (default current directory). U
 * `--update` refreshes refs across the graph. Otherwise a matching root manifest reuses locked commits. Local runs write `.lumiqo/apc.lock` after success. Commit it to share pins. A remote root uses its published lock on first resolution and keeps subsequent locks under `$XDG_CACHE_HOME/apc/locks`. Git objects are cached under `$XDG_CACHE_HOME/apc/git` (default cache home `~/.cache`).
 * `--dest` sets the local plugins directory. Default is `$XDG_DATA_HOME/apc/plugins` with data home defaulting to `~/.local/share`. Unchanged payloads skip setup based on a stored digest. This assumes managed installs remain intact. To rebuild after changing external tools, move the old installation out of the way. Failed setup restores the prior installation, though external side effects remain.
 
+## Discovering the plugin root
+
+Use the returned root as the base directory for plugin files. For example, a consumer can read skills under `$root/skills` without knowing how Composer stores repositories.
+
+```sh
+apc install --json --dest ./plugins github.com/lumiqo/myplugin
+# {"identity":"github.com/lumiqo/myplugin","root":"/work/plugins/github.com/lumiqo/myplugin"}
+root=$(apc path --dest ./plugins github.com/lumiqo/myplugin) || exit 1
+```
+
+On success, `install --json` writes one JSON object to stdout, including when the installation is unchanged. Both `identity` (canonical repository ID) and `root` (absolute host path) are strings. Setup output and diagnostics go to stderr. The example assumes the working directory is `/work`.
+
+Pass the identity to `apc path <repo>`, including for local installs. The same repository URL normalization and destination defaults apply. Use the same `--dest` if supplied during installation. Lookup checks the local installation marker without fetching, accessing the Git cache or running setup. Success prints only the absolute root followed by a newline. A missing or unmanaged installation returns a nonzero status with empty stdout.
+
+For images, read the **container** path from the final image label. Composer sets `org.lumiqot.agent-plugin.root` to `/opt/plugin` for both Dockerfile and `docker.base` builds.
+
+```sh
+docker image inspect --format '{{index .Config.Labels "org.lumiqot.agent-plugin.root"}}' myplugin:dev
+```
+
 ## Optional extension manifest
 
 Standard plugins can omit `.lumiqo/apc.yaml`. When present it accepts the following fields. Only the integer schema version is required.

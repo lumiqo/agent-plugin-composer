@@ -90,6 +90,7 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 			fmt.Fprintf(&body, "RUN %s\n", argv)
 		}
 	}
+	fmt.Fprintf(&body, "LABEL org.lumiqot.agent-plugin.root=%s\n", imagePath)
 	if e = os.WriteFile(file, []byte(body.String()), 0644); e != nil {
 		return e
 	}

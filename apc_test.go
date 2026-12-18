@@ -167,6 +167,11 @@ func TestDocker(t *testing.T) {
 			tag := fmt.Sprintf("apc-test-%d-%t", os.Getpid(), useFile)
 			defer exec.Command("docker", "image", "rm", tag).Run()
 			must(t, run([]string{"build", "--tag", tag, root}))
+			label, e := exec.Command("docker", "image", "inspect", "--format", `{{index .Config.Labels "org.lumiqot.agent-plugin.root"}}`, tag).Output()
+			must(t, e)
+			if string(label) != "/opt/plugin\n" {
+				t.Fatalf("unexpected plugin root %q", label)
+			}
 			files, e := os.ReadDir(tmp)
 			must(t, e)
 			if len(files) > 0 {
@@ -268,5 +273,55 @@ func TestRebase(t *testing.T) {
 	must(t, rebase(rootID, s, false))
 	if s["cwd"] != pluginData+"/logs" {
 		t.Fatal(s)
+	}
+}
+
+func TestDiscovery(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "apc")
+	if out, e := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); e != nil {
+		t.Fatal(e, string(out))
+	}
+	d := fixture(t)
+	src := repo(t, d, "root", "setup: ['echo setup && echo ran >> runs']\n")
+	for _, custom := range []bool{false, true} {
+		target := d + "/data/apc/plugins/" + rootID
+		installArgs := []string{"install", "--json"}
+		pathArgs := []string{"path"}
+		if custom {
+			target = d + "/custom plugins/" + rootID
+			installArgs = append(installArgs, "--dest", "custom plugins")
+			pathArgs = append(pathArgs, "--dest", "custom plugins")
+		}
+		pathArgs = append(pathArgs, "https://EXAMPLE.org/org/root.git")
+		lookup := func() (string, error) {
+			cmd := exec.Command(bin, pathArgs...)
+			cmd.Dir = d
+			cmd.Env = append(os.Environ(), "PATH=/nonexistent", "XDG_CACHE_HOME=relative")
+			out, e := cmd.Output()
+			return string(out), e
+		}
+		if out, e := lookup(); e == nil || out != "" {
+			t.Fatalf("missing installation returned %q, %v", out, e)
+		}
+		for range 2 {
+			cmd := exec.Command(bin, append(installArgs, src)...)
+			cmd.Dir = d
+			out, e := cmd.Output()
+			must(t, e)
+			var result struct{ Identity, Root string }
+			must(t, json.Unmarshal(out, &result))
+			if result.Identity != rootID || result.Root != target {
+				t.Fatalf("unexpected install output %s", out)
+			}
+		}
+		out, e := lookup()
+		must(t, e)
+		if out != target+"\n" || read(t, target+"/repos/"+rootID+"/runs") != "ran\n" {
+			t.Fatalf("unexpected lookup output or repeated setup for %q", out)
+		}
+		must(t, os.Remove(filepath.Join(target, installMarker)))
+		if out, e := lookup(); e == nil || out != "" {
+			t.Fatalf("unmanaged directory returned %q, %v", out, e)
+		}
 	}
 }
