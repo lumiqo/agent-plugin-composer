@@ -1,2 +1,126 @@
-# open-agent-plugin-runner
-Harness-independent runner for Git-distributed agent plugins
+# Agent Plugin Composer
+
+`apc` combines Git repositories into one [Agent Plugin](https://agent-plugins.org/specification) on Linux. Install it locally or build an image containing the same plugin. A separate client handles execution, harness selection and MCP connections.
+
+**Use trusted repositories only.** Review transitive setup commands, Dockerfiles, lock changes and the files you package. Local setup runs with your permissions. The plugin payload intentionally bypasses Docker ignore rules. Keep secrets outside the source snapshot.
+
+## Quick start
+
+Build with Go 1.26 or later. Installation uses Git, GNU cp and /bin/sh. Image builds also require Docker with Buildx and named BuildKit contexts.
+
+```sh
+go build -o /tmp/apc .
+/tmp/apc install /path/to/myplugin
+/tmp/apc install --dest ./plugins --version v1.2.0 github.com/lumiqo/myplugin
+/tmp/apc build --tag myplugin:dev /path/to/myplugin
+```
+
+Paths and repositories in the examples are illustrative. For a standalone example, run the following in an empty directory after building the binary.
+
+```sh
+git init
+mkdir -p .lumiqo bin
+printf '#!/bin/sh\necho hello\n' > bin/hello
+chmod +x bin/hello
+cat > .lumiqo/apc.yaml <<'YAML'
+version: 1
+name: hello
+docker:
+  base: ubuntu:24.04
+setup:
+  - test -x bin/hello
+YAML
+/tmp/apc install
+/tmp/apc build --tag hello:dev
+```
+
+Both commands take flags before the optional root (default current directory). Use `apc install -h` or `apc build -h` for flags. Diagnostics on stderr list selected repos and the winner for each exposed name.
+
+* Local roots must be Git working tree roots. Identity comes from origin, falling back to `local/workspace/<directory>` when absent. Local snapshots include tracked files with working edits and non-ignored untracked files. Commit input files for reproducible distribution. Submodules are unsupported.
+* Remote roots accept `--version` (default `HEAD`). Identities use `domain/owner/repo`. HTTPS and `git@domain:owner/repo.git` spellings normalize to the same identity. Domains and GitHub paths are lowercased. Fetches use HTTPS with Git's configured authentication and URL rewrites.
+* `--update` refreshes refs across the graph. Otherwise a matching root manifest reuses locked commits. Local runs write `.lumiqo/apc.lock` after success. Commit it to share pins. A remote root uses its published lock on first resolution and keeps subsequent locks under `$XDG_CACHE_HOME/apc/locks`. Git objects are cached under `$XDG_CACHE_HOME/apc/git` (default cache home `~/.cache`).
+* `--dest` sets the local plugins directory. Default is `$XDG_DATA_HOME/apc/plugins` with data home defaulting to `~/.local/share`. Unchanged payloads skip setup based on a stored digest. This assumes managed installs remain intact. To rebuild after changing external tools, move the old installation out of the way. Failed setup restores the prior installation, though external side effects remain.
+
+## Optional extension manifest
+
+Standard plugins can omit `.lumiqo/apc.yaml`. When present it accepts the following fields. Only the integer schema version is required.
+
+```yaml
+version: 1
+name: myplugin
+dependencies:
+  - repo: github.com/example/tools
+    version: v1.3.0
+  - repo: github.com/example/shared
+harnesses: [codex, claude]
+docker:
+  base: python:3.13-slim
+setup:
+  - python -m venv .venv
+  - .venv/bin/pip install -r requirements.txt
+```
+
+* `name` overrides the root plugin.json name. Otherwise Composer retains that name or generates one from the repository name. The standard manifest's release version is independent of the extension schema version.
+* Each dependency has a repo and an optional Git tag, branch, full commit ID or default HEAD. Use exact Git spellings. Among compatible SemVer tags Composer takes the highest requested minimum in the same major, including major zero. It recomputes reachable requirements after upgrades. Different majors, distinct incomparable refs, cycles and unstable selections fail. There are no range expressions or searches for newer releases.
+* The JSON lock records schema version, a digest of parsed root inputs and ordered repo/ref/commit pins. A local root uses WORKTREE without a commit because local changes are included. Its snapshot content participates in the installation digest. A dependency's own lock does not override the root graph.
+* Precedence follows a stable topological order. Parents precede all their dependencies. Among ready repos, breadth-first discovery in declaration order wins. For root → A, B and both A and B → C, the order is root, A, B, C. A wins over B and both win over C. C appears once. Ancestor constraints take priority when a sibling is itself shared.
+* Setup runs in reverse precedence order, each command in a fresh `/bin/sh -ec` in that source root. Provide tools such as uv, npm or Go in the target environment. Use relative paths. Generated environments may depend on the installation path or platform. Recreate them for a different target. Composer excludes `.venv`, `node_modules` and `__pycache__` from the payload.
+* Only root `harnesses` applies. Omission means unrestricted. Consumers can read it in the installed extension manifest. Composer supplies no harness adapters.
+
+## Mounting and compatibility
+
+Mount the entire identity directory (shown here relative to the plugins directory).
+
+```text
+github.com/lumiqo/myplugin/
+  .lumiqo/                  root metadata and apc.lock
+  plugin.json
+  mcp.json
+  skills/review             -> ../repos/github.com/example/tools/skills/review
+  bin/hello                 -> ../repos/github.com/lumiqo/myplugin/bin/hello
+  repos/github.com/lumiqo/myplugin/
+  repos/github.com/example/tools/
+```
+
+Sources keep independent language files and assets. Relative links expose whole skill directories and executable files already present under bin/ before setup. Source links must be relative and resolve within their repo. A higher-priority skill replaces the entire lower-priority directory. Commands collide by filename. The standard has no CLI registration field. Consumers can add the composed bin directory to PATH. Other component types such as hooks stay in the source trees and are outside this MVP.
+
+Composer validates its generated documents offline using the upstream Agent Plugins 1.1.0 [plugin schema](https://agent-plugins.org/schemas/1.1.0/plugin.schema.json) and [MCP schema](https://agent-plugins.org/schemas/1.1.0/mcp.schema.json). The unmodified schemas in `schemas/` come from [Agent Plugins](https://github.com/agentplugins/agent-plugins-spec) under [Apache 2.0](schemas/LICENSE). Root standard manifest metadata is retained. Unsupported properties can fail validation. Supply portable arguments and environment values. Schema validation cannot establish whether a target executable or service works.
+
+For example, a source mcp.json can contain
+
+```json
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/mcp.schema.json",
+  "mcpServers": {
+    "review": {
+      "type": "stdio",
+      "command": "./bin/review",
+      "cwd": "./app",
+      "args": ["server.py", "${PLUGIN_ROOT}/config.json"]
+    },
+    "remote": {"type": "streamable-http", "url": "https://example.org/mcp"}
+  }
+}
+```
+
+For `github.com/example/tools`, the standard command becomes `./repos/github.com/example/tools/bin/review` and cwd becomes `./repos/github.com/example/tools/app`. Standard ./ commands resolve from the plugin root independently of cwd. Bare executable names use the client's search path. Omitted cwd becomes the contributing repo. Composer scopes `${PLUGIN_ROOT}` in args, env and cwd to that repo. Relative arguments stay unchanged and `${PLUGIN_DATA}` remains shared. Standard commands cannot expand placeholders. SSE and streamable HTTP entries pass through unchanged.
+
+Server names are first-wins. Within a repo, mcp.json precedes .lumiqo/mcp.json. The latter also accepts a legacy schema-less mcpServers map with optional type (stdio for command, otherwise streamable-http), plain relative cwd and slash-containing relative commands resolved from that cwd. Legacy `${PLUGIN_ROOT}/...` commands explicitly select the repo root. A data-relative executable cannot be represented as a standard plugin-relative command.
+
+## Docker
+
+Use a root Dockerfile **or** docker.base. Both together are ambiguous. Neither means local-only. Dependency Dockerfiles and base settings have no effect.
+
+Composer extends the final stage in a temporary Dockerfile, keeping the root as the original build context and copying Dockerfile.dockerignore alongside the temporary file when present. Normal context rules still apply to your own COPY instructions. In particular, exclude host environments from your own COPY commands. A separate named context `apc_payload` supplies the plugin including hidden metadata. Reserve that stage name and **/opt/plugin** for Composer.
+
+Setup runs in the image with the final USER and leaves WORKDIR intact. Declare USER explicitly in the Dockerfile for non-root write access. Composer sets COPY ownership from that declaration, including named-stage inheritance. It cannot infer a user set only in an external base image. Setup requires /bin/sh in the final stage. Buildx uses its normal cache and loads the result locally as `apc/<lowercase-identity>:<16-digit-payload-hash>` unless overridden with `--tag`. The tag identifies plugin inputs, not mutable base layers. Temporary contexts are removed on return. The image requires no Composer binary.
+
+## Tests
+
+```sh
+go test ./...
+go vet ./...
+APC_DOCKER_TEST=1 go test -count=1 ./...
+```
+
+The default tests use local Git fixtures. The opt-in suite builds and runs both image variants using ubuntu:24.04 and removes its test tags.
