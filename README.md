@@ -137,7 +137,11 @@ Use a root Dockerfile **or** docker.base. Both together are ambiguous. Neither m
 
 Composer extends the final stage in a temporary Dockerfile, keeping the root as the original build context and copying Dockerfile.dockerignore alongside the temporary file when present. Normal context rules still apply to your own COPY instructions. In particular, exclude host environments from your own COPY commands. A separate named context `apc_payload` supplies the plugin including hidden metadata. Reserve that stage name and **/opt/plugin** for Composer.
 
-Setup runs in the image with the final USER and leaves WORKDIR intact. Declare USER explicitly in the Dockerfile for non-root write access. Composer sets COPY ownership from that declaration, including named-stage inheritance. It cannot infer a user set only in an external base image. Setup requires /bin/sh, ln and rm in the final stage. Buildx uses its normal cache and loads the result locally as `apc/<lowercase-identity>:<16-digit-payload-hash>` unless overridden with `--tag`. The tag identifies plugin inputs, not mutable base layers. Temporary contexts are removed on return. The image requires no Composer binary.
+Setup runs as the final image user and leaves WORKDIR intact. Composer first builds and loads the original final stage under a temporary local tag, inspects its USER, then removes the tag. It uses that user for `COPY --chown` in the extended build. This handles users inherited through named stages and external images, including `docker.base`. Both passes use the same Buildx platform selection. Neither USER nor WORKDIR is overridden.
+
+Build one platform at a time. The extra build and load can take time and disk space. Uncached Dockerfile commands may run twice. Keep inputs stable between passes and pin mutable bases by digest for reproducibility. Composer accepts numeric IDs or names containing ASCII letters, digits, underscores, dots and hyphens, with an optional `:group`. Named users and groups must resolve in the final stage. An unset USER uses Docker's default root ownership. Setup requires /bin/sh, ln and rm in the final stage.
+
+Buildx uses its normal cache and loads the result locally as `apc/<lowercase-identity>:<16-digit-payload-hash>` unless overridden with `--tag`. The tag identifies plugin inputs, not mutable base layers. Temporary contexts are removed on return. The image requires no Composer binary.
 
 ## Tests
 

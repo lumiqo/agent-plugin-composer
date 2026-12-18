@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -47,36 +48,32 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 	var body strings.Builder
 	body.Write(b)
 	body.WriteString("\n\n")
-	// Keep USER and WORKDIR intact. Give a declared final-stage user ownership.
 	parsed, e := parser.Parse(bytes.NewReader(b))
 	if e != nil {
 		return e
 	}
-	users := map[string]string{}
-	stage, user := "", ""
 	for _, instruction := range parsed.AST.Children {
-		switch strings.ToUpper(instruction.Value) {
-		case "FROM":
-			if instruction.Next == nil {
-				return fmt.Errorf("missing FROM image")
+		if strings.EqualFold(instruction.Value, "FROM") && instruction.Next != nil {
+			as := instruction.Next.Next
+			if as != nil && as.Next != nil && strings.EqualFold(as.Next.Value, "apc_payload") {
+				return fmt.Errorf("reserved build context name apc_payload")
 			}
-			if stage != "" {
-				users[stage] = user
-			}
-			user = users[strings.ToLower(instruction.Next.Value)]
-			stage = ""
-			if as := instruction.Next.Next; as != nil && as.Next != nil {
-				stage = strings.ToLower(as.Next.Value)
-				if stage == "apc_payload" {
-					return fmt.Errorf("reserved build context name apc_payload")
-				}
-			}
-		case "USER":
-			if instruction.Next == nil {
-				return fmt.Errorf("missing USER value")
-			}
-			user = instruction.Next.Value
 		}
+	}
+
+	// Build both passes with the same builder, contexts and platform selection.
+	build := func(data []byte, name string) error {
+		if err := os.WriteFile(file, data, 0644); err != nil {
+			return err
+		}
+		cmd := exec.Command("docker", "buildx", "build", "--load", "--build-context", "apc_payload="+payload, "-f", file, "-t", name, src)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		return cmd.Run()
+	}
+	user, e := finalUser(build, b, "apc-probe:"+rand.Text())
+	if e != nil {
+		return fmt.Errorf("resolve final Docker user: %w", e)
 	}
 	owner := ""
 	if user != "" {
@@ -98,18 +95,44 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 		return e
 	}
 	fmt.Fprintf(&body, "LABEL org.lumiqot.agent-plugin.root=%s\n", imagePath)
-	if e = os.WriteFile(file, []byte(body.String()), 0644); e != nil {
-		return e
-	}
 	if tag == "" {
 		tag = "apc/" + strings.ToLower(root.Repo) + ":" + sum[:16]
 	}
-	cmd := exec.Command("docker", "buildx", "build", "--load", "--build-context", "apc_payload="+payload, "-f", file, "-t", tag, src)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if e = cmd.Run(); e != nil {
+	if e = build([]byte(body.String()), tag); e != nil {
 		return e
 	}
 	fmt.Println(tag)
 	return nil
+}
+
+// Inspect the resolved stage, including inherited USER, ARG expansion and ONBUILD.
+// Extend the original Dockerfile so a new FROM cannot trigger ONBUILD again.
+func finalUser(build func([]byte, string) error, original []byte, probe string) (string, error) {
+	if err := build(original, probe); err != nil {
+		return "", err
+	}
+	defer func() {
+		if err := exec.Command("docker", "image", "rm", "--no-prune", probe).Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: removing %s: %v\n", probe, err)
+		}
+	}()
+	cmd := exec.Command("docker", "image", "inspect", "--format", "{{json .Config}}", probe)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return configUser(out)
+}
+
+func configUser(out []byte) (string, error) {
+	var config struct{ User string }
+	if err := json.Unmarshal(out, &config); err != nil {
+		return "", err
+	}
+	// Never interpolate arbitrary image metadata into Dockerfile instructions.
+	if config.User != "" && !regexp.MustCompile(`^[a-zA-Z0-9_.-]+(:[a-zA-Z0-9_.-]+)?$`).MatchString(config.User) {
+		return "", fmt.Errorf("unsupported Docker USER %q", config.User)
+	}
+	return config.User, nil
 }

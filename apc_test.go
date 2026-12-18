@@ -415,3 +415,75 @@ func TestPluginData(t *testing.T) {
 		}
 	}
 }
+
+func TestDockerInheritedUser(t *testing.T) {
+	if os.Getenv("APC_DOCKER_TEST") == "" {
+		t.Skip("set APC_DOCKER_TEST=1 for live builds")
+	}
+	for _, tc := range []struct{ name, user, ids, file string }{
+		{"no-setup", "ubuntu", "1000:1000", ""},
+		{"numeric", "12345:23456", "12345:23456", ""},
+		{"named", "ubuntu", "1000:1000", "FROM %s\nWORKDIR /custom"},
+		{"stages", "ubuntu:ubuntu", "1000:1000", "ARG BASE=%s\nFROM --platform=$BUILDPLATFORM ${BASE} AS source\nFROM source AS middle\nFROM middle"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := fixture(t)
+			tag := fmt.Sprintf("apc-test-%d-%s", os.Getpid(), tc.name)
+			base := tag + ":base"
+			cmd := exec.Command("docker", "buildx", "build", "--load", "-t", base, "-")
+			cmd.Stdin = strings.NewReader("FROM ubuntu:24.04\nWORKDIR /inherited\nUSER " + tc.user)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+			defer exec.Command("docker", "image", "rm", base).Run()
+			check := "test $(id -u):$(id -g) = " + tc.ids
+			spec := "setup: ['" + check + " && touch ready && mkdir bin && cp /bin/true bin/generated']\n"
+			if tc.name == "no-setup" {
+				spec = ""
+			}
+			if tc.file == "" {
+				spec += "docker: {base: " + base + "}\n"
+			}
+			root := repo(t, d, "root", spec)
+			if tc.name == "no-setup" {
+				put(t, root, "bin/existing", "#!/bin/sh\nexit 0\n")
+			}
+			work := "/inherited"
+			if tc.file != "" {
+				put(t, root, "Dockerfile", fmt.Sprintf(tc.file, base))
+				if strings.Contains(tc.file, "WORKDIR") {
+					work = "/custom"
+				}
+			}
+			defer exec.Command("docker", "image", "rm", tag).Run()
+			must(t, run([]string{"build", "--tag", tag, root}))
+			config, err := exec.Command("docker", "image", "inspect", "--format", "{{.Config.User}} {{.Config.WorkingDir}}", tag).Output()
+			must(t, err)
+			if string(config) != tc.user+" "+work+"\n" {
+				t.Fatalf("unexpected image config %q", config)
+			}
+			check += " && test $PWD = " + work + " && cd /opt/plugin"
+			if tc.name != "no-setup" {
+				check += " && bin/generated && test -f repos/" + rootID + "/ready"
+			}
+			check += " && touch new bin/new .lumiqo/apc.lock repos/" + rootID + "/.lumiqo/apc.yaml"
+			if out, err := exec.Command("docker", "run", "--rm", tag, "sh", "-ec", check).CombinedOutput(); err != nil {
+				t.Fatal(err, string(out))
+			}
+		})
+	}
+}
+
+func TestConfigUser(t *testing.T) {
+	for _, user := range []string{"", "123", "123:456", "app-user:staff", "app_2:45"} {
+		got, err := configUser([]byte(`{"User":"` + user + `"}`))
+		if err != nil || got != user {
+			t.Fatalf("USER %q returned %q, %v", user, got, err)
+		}
+	}
+	for _, config := range []string{`{"User":"app\nRUN false"}`, `{"User":"app --chmod=777"}`, `{"User":"$USER"}`, `{"User":"a:b:c"}`, "invalid"} {
+		if _, err := configUser([]byte(config)); err == nil {
+			t.Fatalf("accepted %s", config)
+		}
+	}
+}
