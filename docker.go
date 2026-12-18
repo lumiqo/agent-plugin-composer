@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,6 +14,9 @@ import (
 
 	"github.com/moby/buildkit/frontend/dockerfile/parser"
 )
+
+//go:embed install-harness
+var installer []byte
 
 const imagePath = "/opt/plugin"
 
@@ -25,7 +29,7 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 	switch {
 	case os.IsNotExist(e):
 		if base == "" {
-			return fmt.Errorf("local-only plugin: build needs Dockerfile or docker.base")
+			base = "ubuntu:24.04"
 		}
 		if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$`).MatchString(base) {
 			return fmt.Errorf("invalid docker.base")
@@ -55,10 +59,26 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 	for _, instruction := range parsed.AST.Children {
 		if strings.EqualFold(instruction.Value, "FROM") && instruction.Next != nil {
 			as := instruction.Next.Next
-			if as != nil && as.Next != nil && strings.EqualFold(as.Next.Value, "apc_payload") {
-				return fmt.Errorf("reserved build context name apc_payload")
+			if as != nil && as.Next != nil && (strings.EqualFold(as.Next.Value, "apc_payload") || strings.EqualFold(as.Next.Value, "apc_installer")) {
+				return fmt.Errorf("reserved build context name %s", as.Next.Value)
 			}
 		}
+	}
+
+	harnesses := root.Docker.Harnesses
+	for _, name := range harnesses {
+		switch name {
+		case "pi", "claude", "codex":
+		default:
+			return fmt.Errorf("unsupported docker.harnesses entry %q", name)
+		}
+	}
+	dir := filepath.Join(tmp, "installer")
+	if e = os.Mkdir(dir, 0755); e != nil {
+		return e
+	}
+	if e = os.WriteFile(filepath.Join(dir, "install-harness"), installer, 0755); e != nil {
+		return e
 	}
 
 	// Build both passes with the same builder, contexts and platform selection.
@@ -66,7 +86,7 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 		if err := os.WriteFile(file, data, 0644); err != nil {
 			return err
 		}
-		cmd := exec.Command("docker", "buildx", "build", "--load", "--build-context", "apc_payload="+payload, "-f", file, "-t", name, src)
+		cmd := exec.Command("docker", "buildx", "build", "--load", "--build-context", "apc_payload="+payload, "--build-context", "apc_installer="+dir, "-f", file, "-t", name, src)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		return cmd.Run()
@@ -74,6 +94,26 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 	user, e := finalUser(build, b, "apc-probe:"+rand.Text())
 	if e != nil {
 		return fmt.Errorf("resolve final Docker user: %w", e)
+	}
+	body.WriteString("COPY --from=apc_installer --chmod=0755 /install-harness /opt/apc/bin/install-harness\n")
+	if len(harnesses) > 0 {
+		if user != "" {
+			body.WriteString("USER 0:0\n")
+		}
+		argv := append([]string{"/bin/sh", "-ec", `
+HOME=$(mktemp -d)
+export HOME
+trap 'rm -rf "$HOME"' EXIT
+PATH="$PATH:/opt/apc/bin" install-harness "$@"
+for name do command -v "$name" >/dev/null; done`, "install-harness"}, harnesses...)
+		line, err := json.Marshal(argv)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(&body, "RUN %s\n", line)
+		if user != "" {
+			fmt.Fprintf(&body, "USER %s\n", user)
+		}
 	}
 	owner := ""
 	if user != "" {

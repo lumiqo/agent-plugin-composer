@@ -75,6 +75,7 @@ dependencies:
 harnesses: [codex, claude]
 docker:
   base: python:3.13-slim
+  harnesses: [codex, claude]
 setup:
   - python -m venv .venv
   - .venv/bin/pip install -r requirements.txt
@@ -133,11 +134,23 @@ Server names are first-wins. Within a repo, mcp.json precedes .lumiqo/mcp.json. 
 
 ## Docker
 
-Use a root Dockerfile **or** docker.base. Both together are ambiguous. Neither means local-only. Dependency Dockerfiles and base settings have no effect.
+Select an image with `docker.base` or provide a root Dockerfile. Supplying both is an error. With neither, `apc build` starts from `ubuntu:24.04`. Composer ignores dependency Dockerfiles and dependency Docker settings.
 
-Composer extends the final stage in a temporary Dockerfile, keeping the root as the original build context and copying Dockerfile.dockerignore alongside the temporary file when present. Normal context rules still apply to your own COPY instructions. In particular, exclude host environments from your own COPY commands. A separate named context `apc_payload` supplies the plugin including hidden metadata. Reserve that stage name and **/opt/plugin** for Composer.
+### Harness installation
 
-Setup runs as the final image user and leaves WORKDIR intact. Composer first builds and loads the original final stage under a temporary local tag, inspects its USER, then removes the tag. It uses that user for `COPY --chown` in the extended build. This handles users inherited through named stages and external images, including `docker.base`. Both passes use the same Buildx platform selection. Neither USER nor WORKDIR is overridden.
+Set `docker.harnesses` to a list of names from `pi`, `claude` and `codex`. An empty or omitted list skips installation. The top-level `harnesses` field describes compatibility independently. Local `apc install` never installs harnesses.
+
+Before copying the plugin or running setup, Composer invokes one command as root with each requested name as a separate argument, for example `install-harness pi claude codex`. It provides a temporary HOME and appends `/opt/apc/bin` to PATH for that command only. The image needs `/bin/sh`, `mktemp` and `rm` for this step. Setup and runtime retain the original user, HOME and PATH.
+
+Composer includes an executable Bash fallback at `/opt/apc/bin/install-harness`. On modern Ubuntu/Debian images (amd64 or arm64), it skips commands already on PATH, installs a private Node.js 24 under `/opt/apc/node` and exposes missing CLIs through `/usr/local/bin`. Include that directory in the image PATH. Installation needs network access for apt, Node.js and npm. CLI versions follow the npm registry when the layer is rebuilt.
+
+To override the fallback, put an executable named `install-harness` on the base image PATH, for example at `/usr/local/bin/install-harness`. This also supports bases without Bash or apt. Skip existing commands, install missing commands on the original PATH for all users, and exit nonzero on failure. Composer fails the build if the command fails or a requested name is missing from PATH afterward.
+
+### Image assembly
+
+Composer extends the final stage in a temporary Dockerfile, keeping the root as the original build context and copying Dockerfile.dockerignore alongside the temporary file when present. Normal context rules still apply to your own COPY instructions. In particular, exclude host environments from your own COPY commands. A separate named context `apc_payload` supplies the plugin including hidden metadata. Reserve the context names `apc_payload` and `apc_installer` and paths `/opt/plugin` and `/opt/apc` for Composer.
+
+Setup runs as the final image user and leaves WORKDIR intact. Composer first builds and loads the original final stage under a temporary local tag, inspects its USER, then removes the tag. It uses that user for `COPY --chown` in the extended build. This handles users inherited through named stages and external images, including `docker.base`. Both passes use the same Buildx platform selection. Any temporary user change for installation is reversed before setup.
 
 Build one platform at a time. The extra build and load can take time and disk space. Uncached Dockerfile commands may run twice. Keep inputs stable between passes and pin mutable bases by digest for reproducibility. Composer accepts numeric IDs or names containing ASCII letters, digits, underscores, dots and hyphens, with an optional `:group`. Named users and groups must resolve in the final stage. An unset USER uses Docker's default root ownership. Setup requires /bin/sh, ln and rm in the final stage.
 
@@ -149,6 +162,9 @@ Buildx uses its normal cache and loads the result locally as `apc/<lowercase-ide
 go test ./...
 go vet ./...
 APC_DOCKER_TEST=1 go test -count=1 ./...
+APC_HARNESS_TEST=1 go test -count=1 -run TestDockerFreshHarnesses ./...
 ```
 
 The default tests use local Git fixtures. The opt-in suite builds and runs both image variants using ubuntu:24.04 and removes its test tags.
+
+The separate `APC_HARNESS_TEST` downloads all three CLIs and runs their version commands as a non-root user.

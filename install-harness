@@ -1,0 +1,50 @@
+#!/bin/bash
+set -euo pipefail
+
+declare -A packages=(
+    [pi]=@earendil-works/pi-coding-agent
+    [claude]=@anthropic-ai/claude-code
+    [codex]=@openai/codex
+)
+missing=()
+for name do
+    case "$name" in
+        pi|claude|codex) ;;
+        *) echo "Unknown harness: $name" >&2; exit 1 ;;
+    esac
+    if ! command -v "$name" >/dev/null; then
+        missing+=("$name")
+    fi
+done
+if (( ! ${#missing[@]} )); then exit 0; fi
+
+prefix=/opt/apc/node
+if [[ ! -x $prefix/bin/npm ]]; then
+    case "$(dpkg --print-architecture)" in
+        amd64) arch=x64; sha=e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17 ;;
+        arm64) arch=arm64; sha=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;;
+        *) echo "Unsupported architecture" >&2; exit 1 ;;
+    esac
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl xz-utils libstdc++6
+    archive=$(mktemp)
+    trap 'rm -f "$archive"' EXIT
+    curl -fsSL "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-$arch.tar.xz" -o "$archive"
+    echo "$sha  $archive" | sha256sum -c -
+    mkdir -p "$prefix"
+    tar --no-same-owner -xJf "$archive" --strip-components=1 -C "$prefix"
+fi
+
+mkdir -p /usr/local/bin
+for name in "${missing[@]}"; do
+    if command -v "$name" >/dev/null; then continue; fi
+    PATH="$prefix/bin:$PATH" npm install --global --prefix "$prefix" --no-audit --no-fund "${packages[$name]}"
+    test -x "$prefix/bin/$name"
+    cat > "/usr/local/bin/$name" <<WRAPPER
+#!/bin/sh
+export PATH="$prefix/bin:\$PATH"
+exec "$prefix/bin/$name" "\$@"
+WRAPPER
+    chmod 755 "/usr/local/bin/$name"
+    command -v "$name" >/dev/null
+done

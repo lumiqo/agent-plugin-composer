@@ -23,9 +23,12 @@ type manifest struct {
 	Version      int
 	Name         string
 	Dependencies []requirement
-	Docker       struct{ Base string }
-	Harnesses    []string
-	Setup        []string
+	Docker       struct {
+		Base      string
+		Harnesses []string `json:",omitempty"`
+	}
+	Harnesses []string
+	Setup     []string
 }
 type pin struct {
 	Repo   string `json:"repo"`

@@ -152,9 +152,6 @@ func TestDocker(t *testing.T) {
 			put(t, a, "skills/x/SKILL.md", "skill")
 			commit(t, a)
 			spec := "dependencies: [{repo: example.org/org/a}]\nsetup: ['generated && rm ../a/bin/stale && mkdir -p bin && cp /bin/true bin/shared', 'test -f ../a/ready && test -f .lumiqo/apc.yaml && test ! -e .venv && touch ready']\n"
-			if !useFile {
-				spec += "docker: {base: ubuntu:24.04}\n"
-			}
 			root := repo(t, d, "root", spec)
 			put(t, root, ".venv/host", "host")
 			put(t, root, ".dockerignore", ".*\nvisible\n")
@@ -250,7 +247,8 @@ func TestInvalidInputs(t *testing.T) {
 			t.Fatal(files)
 		}
 	}
-	check("build", "local-only")
+	put(t, root, ".lumiqo/apc.yaml", "version: 1\ndocker: {harnesses: [unknown]}\n")
+	check("build", "unsupported docker.harnesses")
 	put(t, root, "Dockerfile", "FROM scratch")
 	put(t, root, ".lumiqo/apc.yaml", "version: 1\ndocker: {base: scratch}\n")
 	check("build", "ambiguous")
@@ -485,5 +483,71 @@ func TestConfigUser(t *testing.T) {
 		if _, err := configUser([]byte(config)); err == nil {
 			t.Fatalf("accepted %s", config)
 		}
+	}
+}
+
+func TestDefaultInstaller(t *testing.T) {
+	d := t.TempDir()
+	for _, name := range []string{"pi", "claude", "codex"} {
+		put(t, d, "bin/"+name, "#!/bin/sh\nexit 1\n")
+	}
+	t.Setenv("PATH", d+"/bin")
+	must(t, exec.Command("./install-harness", "pi", "claude", "codex").Run())
+	if exec.Command("./install-harness", "pi", "unknown").Run() == nil {
+		t.Fatal("accepted unknown harness")
+	}
+}
+
+func TestDockerInstaller(t *testing.T) {
+	if os.Getenv("APC_DOCKER_TEST") == "" {
+		t.Skip("set APC_DOCKER_TEST=1 for live builds")
+	}
+	d := fixture(t)
+	tag := fmt.Sprintf("apc-installer-%d", os.Getpid())
+	base := tag + ":base"
+	cmd := exec.Command("docker", "buildx", "build", "--load", "-t", base, "-")
+	cmd.Stdin = strings.NewReader(`FROM ubuntu:24.04
+ENV HOME=/runtime
+RUN ln -s /bin/true /usr/local/bin/pi
+COPY --chmod=755 <<'SCRIPT' /usr/local/bin/install-harness
+#!/bin/sh
+set -e
+test "$(id -u)" = 0
+test "$HOME" != /runtime
+test "$*" = "pi claude codex" || exit 23
+ln -s /bin/true /usr/local/bin/claude
+ln -s /bin/true /usr/local/bin/codex
+SCRIPT
+USER ubuntu
+`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	defer exec.Command("docker", "image", "rm", base).Run()
+	defer exec.Command("docker", "image", "rm", tag).Run()
+	spec := "docker: {base: " + base + ", harnesses: [pi, claude, codex]}\n"
+	root := repo(t, d, "root", spec+"setup: ['pi && claude && codex']\n")
+	must(t, run([]string{"build", "--tag", tag, root}))
+	check := `test "$(id -u)" = 1000 && test "$HOME" = /runtime && pi && claude && codex && /opt/apc/bin/install-harness pi claude codex`
+	if out, err := exec.Command("docker", "run", "--rm", tag, "sh", "-ec", check).CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	put(t, root, ".lumiqo/apc.yaml", "version: 1\n"+strings.ReplaceAll(spec, "pi, claude, codex", "pi"))
+	if run([]string{"build", "--tag", tag, root}) == nil {
+		t.Fatal("ignored installer failure")
+	}
+}
+
+func TestDockerFreshHarnesses(t *testing.T) {
+	if os.Getenv("APC_HARNESS_TEST") == "" {
+		t.Skip("set APC_HARNESS_TEST=1 to download and test all three CLIs")
+	}
+	root := repo(t, fixture(t), "root", "docker: {harnesses: [pi, claude, codex]}\n")
+	tag := fmt.Sprintf("apc-fresh-%d", os.Getpid())
+	defer exec.Command("docker", "image", "rm", tag).Run()
+	must(t, run([]string{"build", "--tag", tag, root}))
+	check := `test "$HOME" = /home/ubuntu && pi --version && claude --version && codex --version`
+	if out, err := exec.Command("docker", "run", "--rm", "--user", "ubuntu", tag, "sh", "-ec", check).CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
 	}
 }
