@@ -83,12 +83,19 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 		owner = "--chown=" + user + " "
 	}
 	fmt.Fprintf(&body, "COPY --from=apc_payload %s/ %s/\n", owner, imagePath)
-	for i := len(order) - 1; i >= 0; i-- {
-		n := order[i]
-		for _, line := range n.Setup {
-			argv, _ := json.Marshal([]string{"/bin/sh", "-ec", "cd " + imagePath + "/repos/" + n.Repo + "\n" + line})
-			fmt.Fprintf(&body, "RUN %s\n", argv)
+	if e = setupSteps(order, func(repo, line string) error {
+		prefix := "cd " + imagePath + "\n"
+		if repo != "" {
+			prefix = "cd " + imagePath + "/repos/" + repo + "\nexport PATH=" + imagePath + "/bin:$PATH\n"
 		}
+		argv, err := json.Marshal([]string{"/bin/sh", "-ec", prefix + line})
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(&body, "RUN %s\n", argv)
+		return err
+	}); e != nil {
+		return e
 	}
 	fmt.Fprintf(&body, "LABEL org.lumiqot.agent-plugin.root=%s\n", imagePath)
 	if e = os.WriteFile(file, []byte(body.String()), 0644); e != nil {

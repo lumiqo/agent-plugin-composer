@@ -147,11 +147,11 @@ func TestDocker(t *testing.T) {
 			d := fixture(t)
 			tmp := t.TempDir()
 			t.Setenv("TMPDIR", tmp)
-			a := repo(t, d, "a", "docker: {base: ignored}\nsetup: ['touch ready']\n")
+			a := repo(t, d, "a", "docker: {base: ignored}\nsetup: ['mkdir -p bin && cp /bin/true bin/generated && cp /bin/true bin/stale && cp /bin/false bin/shared && touch ready']\n")
 			put(t, a, "Dockerfile", "INVALID")
 			put(t, a, "skills/x/SKILL.md", "skill")
 			commit(t, a)
-			spec := "dependencies: [{repo: example.org/org/a}]\nsetup: ['test -f ../a/ready && test -f .lumiqo/apc.yaml && test ! -e .venv && touch ready']\n"
+			spec := "dependencies: [{repo: example.org/org/a}]\nsetup: ['generated && rm ../a/bin/stale && mkdir -p bin && cp /bin/true bin/shared', 'test -f ../a/ready && test -f .lumiqo/apc.yaml && test ! -e .venv && touch ready']\n"
 			if !useFile {
 				spec += "docker: {base: ubuntu:24.04}\n"
 			}
@@ -177,7 +177,7 @@ func TestDocker(t *testing.T) {
 			if len(files) > 0 {
 				t.Fatal(files)
 			}
-			check := "test -f /opt/plugin/repos/" + rootID + "/ready && test -f /opt/plugin/skills/x/SKILL.md && test -f /opt/plugin/.lumiqo/apc.lock"
+			check := "test ! -L /opt/plugin/bin/stale && test $(readlink /opt/plugin/bin/shared) = ../repos/" + rootID + "/bin/shared && /opt/plugin/bin/generated && /opt/plugin/bin/shared && test -f /opt/plugin/repos/" + rootID + "/ready && test -f /opt/plugin/skills/x/SKILL.md && test -f /opt/plugin/.lumiqo/apc.lock"
 			if useFile {
 				check += " && test $(id -u) = 1000 && test $PWD = /work"
 			}
@@ -323,5 +323,57 @@ func TestDiscovery(t *testing.T) {
 		if out, e := lookup(); e == nil || out != "" {
 			t.Fatalf("unmanaged directory returned %q, %v", out, e)
 		}
+	}
+}
+
+func TestSetupCommands(t *testing.T) {
+	cache, err := exec.Command("go", "env", "GOCACHE").Output()
+	must(t, err)
+	t.Setenv("GOCACHE", strings.TrimSpace(string(cache)))
+	d := fixture(t)
+	dep := repo(t, d, "dep", `setup:
+  - go build -o bin/generated main.go
+  - cp bin/generated bin/shared
+`)
+	put(t, dep, "main.go", "package main\nfunc main(){ println(\"generated\") }")
+	commit(t, dep)
+	mid := repo(t, d, "mid", `dependencies: [{repo: example.org/org/dep}]
+setup:
+  - generated 2> ready
+  - cp bin/tool bin/shared
+`)
+	put(t, mid, "bin/tool", "#!/bin/sh\necho mid\n")
+	commit(t, mid)
+	root := repo(t, d, "root", `dependencies: [{repo: example.org/org/mid}]
+setup:
+  - test "$(cat ../mid/ready)" = generated && test "$(shared)" = mid
+  - rm bin/shared bin/stale ../mid/bin/tool
+  - chmod -x bin/disabled
+  - cp ../mid/bin/shared bin/new
+`)
+	for _, name := range []string{"shared", "stale", "disabled"} {
+		put(t, root, "bin/"+name, "#!/bin/sh\nexit 1\n")
+	}
+	target := d + "/data/apc/plugins/" + rootID
+	for i := 0; i < 2; i++ {
+		must(t, run([]string{"install", root}))
+		for name, repo := range map[string]string{"generated": "dep", "shared": "mid", "new": "root"} {
+			link, err := os.Readlink(target + "/bin/" + name)
+			must(t, err)
+			if link != "../repos/example.org/org/"+repo+"/bin/"+name {
+				t.Fatal(link)
+			}
+		}
+		for _, name := range []string{"stale", "disabled", "tool"} {
+			if _, err := os.Lstat(target + "/bin/" + name); !os.IsNotExist(err) {
+				t.Fatalf("stale %s: %v", name, err)
+			}
+		}
+		if i == 0 {
+			put(t, target, "keep", "yes")
+		}
+	}
+	if read(t, target+"/keep") != "yes" {
+		t.Fatal("cache miss")
 	}
 }

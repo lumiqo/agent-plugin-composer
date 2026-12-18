@@ -95,8 +95,16 @@ func compose(dir string, order []*node, l lock) error {
 		return e
 	}
 	servers := object{}
+	kinds := []string{"skills", "bin"}
+	if hasSetup(order) {
+		// COPY --chown must include bin even when all commands are generated.
+		if e = os.Mkdir(filepath.Join(dir, "bin"), 0755); e != nil {
+			return e
+		}
+		kinds = []string{"skills"}
+	}
 	for _, n := range order {
-		for _, kind := range []string{"skills", "bin"} {
+		for _, kind := range kinds {
 			if e = expose(dir, n, kind); e != nil {
 				return e
 			}
@@ -266,4 +274,51 @@ func rebase(repo string, s object, legacy bool) error {
 		}
 	}
 	return nil
+}
+
+func hasSetup(order []*node) bool {
+	return slices.ContainsFunc(order, func(n *node) bool { return len(n.Setup) > 0 })
+}
+
+// Run the same shell steps on the host and in the final image. Only initialized
+// repositories participate in PATH, so pending parents cannot shadow dependencies.
+func setupSteps(order []*node, run func(string, string) error) error {
+	if !hasSetup(order) {
+		return nil
+	}
+	refresh := func(initialized []*node) error {
+		var repos []string
+		for _, n := range initialized {
+			repos = append(repos, n.Repo)
+		}
+		return run("", `cd ./bin
+for link in ./* ./.[!.]* ./..?*; do
+    if [ -L "$link" ]; then rm "$link"; fi
+done
+for repo in `+strings.Join(repos, " ")+`; do
+    dir="../repos/$repo/bin"
+    for file in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+        [ -f "$file" ] && [ -x "$file" ] || continue
+        link="./${file##*/}"
+        [ -L "$link" ] || ln -s "$file" "$link"
+    done
+done`)
+	}
+	for i := len(order) - 1; i >= 0; i-- {
+		n := order[i]
+		if len(n.Setup) == 0 {
+			continue
+		}
+		if i+1 < len(order) {
+			if err := refresh(order[i+1:]); err != nil {
+				return err
+			}
+		}
+		for _, line := range n.Setup {
+			if err := run(n.Repo, line); err != nil {
+				return err
+			}
+		}
+	}
+	return refresh(order)
 }

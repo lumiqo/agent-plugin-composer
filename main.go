@@ -76,6 +76,7 @@ func checkLinks(dir string) error {
 
 func digest(dir string) (string, error) {
 	h := sha256.New()
+	h.Write([]byte("apc-setup-bin-v1\x00"))
 	e := filepath.WalkDir(dir, func(path string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
@@ -453,20 +454,27 @@ func install(payload, target string, order []*node, sum string, machine bool) (e
 	if e := exec.Command("cp", "-a", payload+"/.", target).Run(); e != nil {
 		return e
 	}
-	for i := len(order) - 1; i >= 0; i-- {
-		n := order[i]
-		for _, line := range n.Setup {
-			cmd := exec.Command("/bin/sh", "-ec", line)
-			cmd.Dir = filepath.Join(target, "repos", n.Repo)
-			cmd.Stdout = os.Stdout
-			if machine {
-				cmd.Stdout = os.Stderr
-			}
-			cmd.Stderr = os.Stderr
-			if e := cmd.Run(); e != nil {
-				return fmt.Errorf("%s setup: %w", n.Repo, e)
-			}
+	if e := setupSteps(order, func(repo, line string) error {
+		cmd := exec.Command("/bin/sh", "-ec", line)
+		cmd.Dir = target
+		if repo != "" {
+			cmd.Dir = filepath.Join(target, "repos", repo)
+			cmd.Env = append(os.Environ(), "PATH="+filepath.Join(target, "bin")+":"+os.Getenv("PATH"))
 		}
+		cmd.Stdout = os.Stdout
+		if machine {
+			cmd.Stdout = os.Stderr
+		}
+		cmd.Stderr = os.Stderr
+		if e := cmd.Run(); e != nil {
+			if repo == "" {
+				return fmt.Errorf("refresh bin: %w", e)
+			}
+			return fmt.Errorf("%s setup: %w", repo, e)
+		}
+		return nil
+	}); e != nil {
+		return e
 	}
 	if !machine {
 		fmt.Println(target)

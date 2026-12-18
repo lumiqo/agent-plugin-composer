@@ -6,7 +6,7 @@
 
 ## Quick start
 
-Build with Go 1.26 or later. Installation uses Git, GNU cp and /bin/sh. Image builds also require Docker with Buildx and named BuildKit contexts.
+Build with Go 1.26 or later. Installation uses Git, GNU cp and /bin/sh. Setup also uses ln and rm to refresh command links. Image builds also require Docker with Buildx and named BuildKit contexts.
 
 ```sh
 go build -o /tmp/apc .
@@ -84,7 +84,7 @@ setup:
 * Each dependency has a repo and an optional Git tag, branch, full commit ID or default HEAD. Use exact Git spellings. Among compatible SemVer tags Composer takes the highest requested minimum in the same major, including major zero. It recomputes reachable requirements after upgrades. Different majors, distinct incomparable refs, cycles and unstable selections fail. There are no range expressions or searches for newer releases.
 * The JSON lock records schema version, a digest of parsed root inputs and ordered repo/ref/commit pins. A local root uses WORKTREE without a commit because local changes are included. Its snapshot content participates in the installation digest. A dependency's own lock does not override the root graph.
 * Precedence follows a stable topological order. Parents precede all their dependencies. Among ready repos, breadth-first discovery in declaration order wins. For root → A, B and both A and B → C, the order is root, A, B, C. A wins over B and both win over C. C appears once. Ancestor constraints take priority when a sibling is itself shared.
-* Setup runs in reverse precedence order, each command in a fresh `/bin/sh -ec` in that source root. Provide tools such as uv, npm or Go in the target environment. Use relative paths. Generated environments may depend on the installation path or platform. Recreate them for a different target. Composer excludes `.venv`, `node_modules` and `__pycache__` from the payload.
+* Setup runs in reverse precedence order, each command in a fresh `/bin/sh -ec` in that source root. During setup, Composer prepends the composed bin directory to PATH with commands from repositories that have already finished initialization. Use ./bin/name for commands from the current repository. Provide tools such as uv, npm or Go in the target environment. Use relative paths. Generated environments may depend on the installation path or platform. Recreate them for a different target. Composer excludes `.venv`, `node_modules` and `__pycache__` from the payload.
 * Only root `harnesses` applies. Omission means unrestricted. Consumers can read it in the installed extension manifest. Composer supplies no harness adapters.
 
 ## Mounting and compatibility
@@ -102,7 +102,7 @@ github.com/lumiqo/myplugin/
   repos/github.com/example/tools/
 ```
 
-Sources keep independent language files and assets. Relative links expose whole skill directories and executable files already present under bin/ before setup. Source links must be relative and resolve within their repo. A higher-priority skill replaces the entire lower-priority directory. Commands collide by filename. The standard has no CLI registration field. Consumers can add the composed bin directory to PATH. Other component types such as hooks stay in the source trees and are outside this MVP.
+Sources keep independent language files and assets. Relative links expose whole skill directories and executable files directly under each repository’s `bin/`. After setup, Composer rebuilds the command links in precedence order, including generated executables such as `go build -o bin/hello .`. Removing a command or clearing its executable bits lets the next eligible repository provide it. Source links must be relative and resolve within their repo. A higher-priority skill replaces the entire lower-priority directory. Commands collide by filename. The standard has no CLI registration field. Consumers can add the composed bin directory to PATH. Other component types such as hooks stay in the source trees and are outside this MVP.
 
 Composer validates its generated documents offline using the upstream Agent Plugins 1.1.0 [plugin schema](https://agent-plugins.org/schemas/1.1.0/plugin.schema.json) and [MCP schema](https://agent-plugins.org/schemas/1.1.0/mcp.schema.json). The unmodified schemas in `schemas/` come from [Agent Plugins](https://github.com/agentplugins/agent-plugins-spec) under [Apache 2.0](schemas/LICENSE). Root standard manifest metadata is retained. Unsupported properties can fail validation. Supply portable arguments and environment values. Schema validation cannot establish whether a target executable or service works.
 
@@ -133,7 +133,7 @@ Use a root Dockerfile **or** docker.base. Both together are ambiguous. Neither m
 
 Composer extends the final stage in a temporary Dockerfile, keeping the root as the original build context and copying Dockerfile.dockerignore alongside the temporary file when present. Normal context rules still apply to your own COPY instructions. In particular, exclude host environments from your own COPY commands. A separate named context `apc_payload` supplies the plugin including hidden metadata. Reserve that stage name and **/opt/plugin** for Composer.
 
-Setup runs in the image with the final USER and leaves WORKDIR intact. Declare USER explicitly in the Dockerfile for non-root write access. Composer sets COPY ownership from that declaration, including named-stage inheritance. It cannot infer a user set only in an external base image. Setup requires /bin/sh in the final stage. Buildx uses its normal cache and loads the result locally as `apc/<lowercase-identity>:<16-digit-payload-hash>` unless overridden with `--tag`. The tag identifies plugin inputs, not mutable base layers. Temporary contexts are removed on return. The image requires no Composer binary.
+Setup runs in the image with the final USER and leaves WORKDIR intact. Declare USER explicitly in the Dockerfile for non-root write access. Composer sets COPY ownership from that declaration, including named-stage inheritance. It cannot infer a user set only in an external base image. Setup requires /bin/sh, ln and rm in the final stage. Buildx uses its normal cache and loads the result locally as `apc/<lowercase-identity>:<16-digit-payload-hash>` unless overridden with `--tag`. The tag identifies plugin inputs, not mutable base layers. Temporary contexts are removed on return. The image requires no Composer binary.
 
 ## Tests
 
