@@ -118,7 +118,13 @@ func compose(dir string, order []*node, l lock) error {
 	if e = emit(dir, "mcp", object{"mcpServers": servers}); e != nil {
 		return e
 	}
-	return checkLinks(dir)
+	var live []string
+	for _, n := range order {
+		if n.live != "" {
+			live = append(live, n.dir)
+		}
+	}
+	return checkLinks(dir, live...)
 }
 
 func expose(dir string, n *node, kind string) error {
@@ -288,7 +294,7 @@ func hasSetup(order []*node) bool {
 
 // Run the same shell steps on the host and in the final image. Only initialized
 // repositories participate in PATH, so pending parents cannot shadow dependencies.
-func setupSteps(order []*node, run func(string, string) error) error {
+func setupSteps(order []*node, run func(*node, string) error) error {
 	if !hasSetup(order) {
 		return nil
 	}
@@ -297,7 +303,7 @@ func setupSteps(order []*node, run func(string, string) error) error {
 		for _, n := range initialized {
 			repos = append(repos, n.Repo)
 		}
-		return run("", `cd ./bin
+		return run(nil, `cd ./bin
 for link in ./* ./.[!.]* ./..?*; do
     if [ -L "$link" ]; then rm "$link"; fi
 done
@@ -321,7 +327,7 @@ done`)
 			}
 		}
 		for _, line := range n.Setup {
-			if err := run(n.Repo, line); err != nil {
+			if err := run(n, line); err != nil {
 				return err
 			}
 		}

@@ -20,7 +20,11 @@ type requirement struct {
 	Version string
 }
 type manifest struct {
-	Version      int
+	Version int
+	// Identity and Tag describe a local checkout: build and link use the
+	// identity, and a lock that uses the link records the tag as its ref.
+	Identity     string `yaml:"repo" json:",omitempty"`
+	Tag          string `json:",omitempty"`
 	Name         string
 	Dependencies []requirement
 	Docker       struct {
@@ -44,6 +48,9 @@ type node struct {
 	pin
 	manifest
 	dir string
+	// live is the link target placed in the payload for a linked repository
+	// and real its resolved directory. Both are empty for fetched sources.
+	live, real string
 }
 
 var identity = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*/[a-zA-Z0-9_][a-zA-Z0-9_.-]*/[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
@@ -82,6 +89,14 @@ func (n *node) read() error {
 	if n.Version != 1 {
 		return fmt.Errorf("%s: expected apc version 1", n.Repo)
 	}
+	if n.Identity != "" {
+		if n.Identity, e = canonical(n.Identity); e != nil {
+			return fmt.Errorf("%s: repo: %w", n.Repo, e)
+		}
+	}
+	if n.Tag != "" && (!refName.MatchString(n.Tag) || strings.Contains(n.Tag, "..")) {
+		return fmt.Errorf("%s: invalid tag %q", n.Repo, n.Tag)
+	}
 	for i := range n.Dependencies {
 		r := &n.Dependencies[i]
 		if r.Repo, e = canonical(r.Repo); e != nil {
@@ -112,9 +127,43 @@ type resolver struct {
 	cache, tmp string
 	locked     map[string]pin
 	loaded     map[requirement]*node
+	links      map[string]string
+	linked     map[string]*node
+}
+
+func warnIdentity(n *node) {
+	if n.Identity != "" && n.Identity != n.Repo {
+		fmt.Fprintf(os.Stderr, "warning: %s declares repo %s\n", n.Repo, n.Identity)
+	}
+}
+
+// A link replaces every version of a repository. The lock records the tag the
+// linked directory declares, or the requested version, without checking that
+// the remote has it.
+func (r *resolver) link(q requirement, entry string) (*node, error) {
+	if n := r.linked[q.Repo]; n != nil {
+		return n, nil
+	}
+	real, e := filepath.EvalSymlinks(entry)
+	if e != nil {
+		return nil, fmt.Errorf("linked %s: %w", q.Repo, e)
+	}
+	n := &node{pin: pin{Repo: q.Repo, Ref: q.Version}, dir: real, live: entry, real: real}
+	if e = n.read(); e != nil {
+		return nil, e
+	}
+	warnIdentity(n)
+	if n.Tag != "" {
+		n.Ref = n.Tag
+	}
+	r.linked[q.Repo] = n
+	return n, nil
 }
 
 func (r *resolver) load(q requirement) (*node, error) {
+	if entry, ok := r.links[q.Repo]; ok {
+		return r.link(q, entry)
+	}
 	if n := r.loaded[q]; n != nil {
 		return n, nil
 	}
@@ -175,6 +224,7 @@ func (r *resolver) load(q requirement) (*node, error) {
 	if e = n.read(); e != nil {
 		return nil, e
 	}
+	warnIdentity(n)
 	r.loaded[q] = n
 	return n, nil
 }

@@ -20,8 +20,16 @@ var installer []byte
 
 const imagePath = "/opt/plugin"
 
-func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error {
+func dockerBuild(tmp, src, payload string, order []*node, tag, prefix, sum string, machine bool) (string, error) {
 	root := order[0]
+	if tag == "" {
+		// The tag names the payload, so an existing image is reused.
+		tag = prefix + strings.ToLower(root.Repo) + ":" + sum[:16]
+		if exec.Command("docker", "image", "inspect", tag).Run() == nil {
+			fmt.Fprintln(os.Stderr, "unchanged", tag)
+			return tag, nil
+		}
+	}
 	base := root.Docker.Base
 	original := filepath.Join(src, "Dockerfile")
 	b, e := os.ReadFile(original)
@@ -32,21 +40,21 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 			base = "ubuntu:24.04"
 		}
 		if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$`).MatchString(base) {
-			return fmt.Errorf("invalid docker.base")
+			return "", fmt.Errorf("invalid docker.base")
 		}
 		b = []byte("FROM " + base)
 	case e != nil:
-		return e
+		return "", e
 	case base != "":
-		return fmt.Errorf("ambiguous Dockerfile and docker.base")
+		return "", fmt.Errorf("ambiguous Dockerfile and docker.base")
 	default:
 		ignore, e := os.ReadFile(original + ".dockerignore")
 		if e == nil {
 			if e = os.WriteFile(file+".dockerignore", ignore, 0644); e != nil {
-				return e
+				return "", e
 			}
 		} else if !os.IsNotExist(e) {
-			return e
+			return "", e
 		}
 	}
 	var body strings.Builder
@@ -54,13 +62,13 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 	body.WriteString("\n\n")
 	parsed, e := parser.Parse(bytes.NewReader(b))
 	if e != nil {
-		return e
+		return "", e
 	}
 	for _, instruction := range parsed.AST.Children {
 		if strings.EqualFold(instruction.Value, "FROM") && instruction.Next != nil {
 			as := instruction.Next.Next
 			if as != nil && as.Next != nil && (strings.EqualFold(as.Next.Value, "apc_payload") || strings.EqualFold(as.Next.Value, "apc_installer")) {
-				return fmt.Errorf("reserved build context name %s", as.Next.Value)
+				return "", fmt.Errorf("reserved build context name %s", as.Next.Value)
 			}
 		}
 	}
@@ -70,15 +78,15 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 		switch name {
 		case "pi", "claude", "codex":
 		default:
-			return fmt.Errorf("unsupported docker.harnesses entry %q", name)
+			return "", fmt.Errorf("unsupported docker.harnesses entry %q", name)
 		}
 	}
 	dir := filepath.Join(tmp, "installer")
 	if e = os.Mkdir(dir, 0755); e != nil {
-		return e
+		return "", e
 	}
 	if e = os.WriteFile(filepath.Join(dir, "install-harness"), installer, 0755); e != nil {
-		return e
+		return "", e
 	}
 
 	// Build both passes with the same builder, contexts and platform selection.
@@ -88,12 +96,15 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, sum string) error
 		}
 		cmd := exec.Command("docker", "buildx", "build", "--load", "--build-context", "apc_payload="+payload, "--build-context", "apc_installer="+dir, "-f", file, "-t", name, src)
 		cmd.Stdout = os.Stdout
+		if machine {
+			cmd.Stdout = os.Stderr
+		}
 		cmd.Stderr = os.Stderr
 		return cmd.Run()
 	}
 	user, e := finalUser(build, b, "apc-probe:"+rand.Text())
 	if e != nil {
-		return fmt.Errorf("resolve final Docker user: %w", e)
+		return "", fmt.Errorf("resolve final Docker user: %w", e)
 	}
 	body.WriteString("COPY --from=apc_installer --chmod=0755 /install-harness /opt/apc/bin/install-harness\n")
 	if len(harnesses) > 0 {
@@ -108,7 +119,7 @@ PATH="$PATH:/opt/apc/bin" install-harness "$@"
 for name do command -v "$name" >/dev/null; done`, "install-harness"}, harnesses...)
 		line, err := json.Marshal(argv)
 		if err != nil {
-			return err
+			return "", err
 		}
 		fmt.Fprintf(&body, "RUN %s\n", line)
 		if user != "" {
@@ -120,10 +131,10 @@ for name do command -v "$name" >/dev/null; done`, "install-harness"}, harnesses.
 		owner = "--chown=" + user + " "
 	}
 	fmt.Fprintf(&body, "COPY --from=apc_payload %s/ %s/\n", owner, imagePath)
-	if e = setupSteps(order, func(repo, line string) error {
-		prefix := "cd " + imagePath + "\n"
-		if repo != "" {
-			prefix = "cd " + imagePath + "/repos/" + repo + "\nexport PATH=" + imagePath + "/bin:$PATH\n"
+	if e = setupSteps(order, func(n *node, line string) error {
+		prefix := "cd " + imagePath + "\nexport APC_PLUGIN_ROOT=" + imagePath + "\n"
+		if n != nil {
+			prefix = "cd " + imagePath + "/repos/" + n.Repo + "\nexport APC_PLUGIN_ROOT=" + imagePath + " PATH=" + imagePath + "/bin:$PATH\n"
 		}
 		argv, err := json.Marshal([]string{"/bin/sh", "-ec", prefix + line})
 		if err != nil {
@@ -132,17 +143,13 @@ for name do command -v "$name" >/dev/null; done`, "install-harness"}, harnesses.
 		_, err = fmt.Fprintf(&body, "RUN %s\n", argv)
 		return err
 	}); e != nil {
-		return e
+		return "", e
 	}
 	fmt.Fprintf(&body, "LABEL org.lumiqot.agent-plugin.root=%s\n", imagePath)
-	if tag == "" {
-		tag = "apc/" + strings.ToLower(root.Repo) + ":" + sum[:16]
-	}
 	if e = build([]byte(body.String()), tag); e != nil {
-		return e
+		return "", e
 	}
-	fmt.Println(tag)
-	return nil
+	return tag, nil
 }
 
 // Inspect the resolved stage, including inherited USER, ARG expansion and ONBUILD.

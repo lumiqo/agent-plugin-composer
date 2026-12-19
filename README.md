@@ -1,45 +1,48 @@
 # Agent Plugin Composer
 
-`apc` combines Git repositories into one [Agent Plugin](https://agent-plugins.org/specification) on Linux. Install it locally or build an image containing the same plugin. A separate client handles execution, harness selection and MCP connections.
+`apc` combines Git repositories into one [Agent Plugin](https://agent-plugins.org/specification) on Linux. It installs the plugin on the host and builds an image containing the same plugin. A separate client handles execution, harness selection and MCP connections.
 
 **Use trusted repositories only.** Review transitive setup commands, Dockerfiles, lock changes and the files you package. Local setup runs with your permissions. The plugin payload intentionally bypasses Docker ignore rules. Keep secrets outside the source snapshot.
 
-## Quick start
+## Commands
 
-Build with Go 1.26 or later. Installation uses Git, GNU cp and /bin/sh. Setup also uses ln and rm to refresh command links. Image builds also require Docker with Buildx and named BuildKit contexts.
+Build with Go 1.26 or later. Composer uses Git, GNU cp and /bin/sh. Setup also uses ln and rm to refresh command links. Images require Docker with Buildx and named BuildKit contexts.
+
+| command | root | result |
+|---|---|---|
+| `apc install [flags] domain/owner/repo` | the remote repository; the working directory is never read | `$XDG_DATA_HOME/apc/plugins/<identity>` and image `apc/<identity>:<hash>` |
+| `apc build [flags] [directory]` | a local directory (default `.`) | `$XDG_DATA_HOME/apc/builds/<identity>` and image `apc-local/<identity>:<hash>` |
+| `apc setup [flags] [directory]` | a local directory, used in place | `$XDG_DATA_HOME/apc/dev/<identity>`; setup runs in the directory |
+| `apc link [directory]` | a local directory | runs `apc setup`, then uses the directory for its identity in every later build, install and setup |
+| `apc unlink [domain/owner/repo]` | | removes a link (default: the identity of the current directory) |
+| `apc list` | | prints `identity -> directory` for each link, marking missing directories |
+| `apc path [--dest dir] [--build] domain/owner/repo` | | prints an installation or (`--build`) build root |
 
 ```sh
 go build -o /tmp/apc .
-/tmp/apc install /path/to/myplugin
-/tmp/apc install --dest ./plugins --version v1.2.0 github.com/lumiqo/myplugin
-/tmp/apc build --tag myplugin:dev /path/to/myplugin
+/tmp/apc install --version v1.2.0 github.com/lumiqo/myplugin
+/tmp/apc install --no-image --dest ./plugins github.com/lumiqo/myplugin
+cd ~/src/myplugin && /tmp/apc build
+/tmp/apc link ~/src/tools      # later builds and installs use this checkout for its identity
+/tmp/apc unlink github.com/lumiqo/tools
 ```
 
-Paths and repositories in the examples are illustrative. For a standalone example, run the following in an empty directory after building the binary.
+`install` and `build` install on the host and build the image by default. Pass `--no-image` to skip the image, `--no-host` to skip the host installation (for setup that only works inside the image, such as commands from `docker.harnesses`), or `--tag` to name the image. Without `--tag`, an existing image with the payload's tag is reused. Diagnostics on stderr list selected repos (`LINK <directory>` for links) and the winner for each exposed name.
 
-```sh
-git init
-mkdir -p .lumiqo bin
-printf '#!/bin/sh\necho hello\n' > bin/hello
-chmod +x bin/hello
-cat > .lumiqo/apc.yaml <<'YAML'
-version: 1
-name: hello
-docker:
-  base: ubuntu:24.04
-setup:
-  - test -x bin/hello
-YAML
-/tmp/apc install
-/tmp/apc build --tag hello:dev
-```
+* **Identity.** Remote roots and dependencies use `domain/owner/repo`. HTTPS and `git@domain:owner/repo.git` spellings normalize to the same identity. Domains and GitHub paths are lowercased. A local directory takes its identity from `repo` in `.lumiqo/apc.yaml`, falling back to `local/workspace/<directory>`; Git remotes are not consulted. A fetched repository's own `repo` field is ignored (a mismatch is reported).
+* **Sources.** Fetches use HTTPS with Git's configured authentication and URL rewrites. A local directory inside a Git work tree contributes tracked files with working edits and non-ignored untracked files; any other directory contributes every file except `.git`. Submodules are unsupported. `.venv`, `node_modules` and `__pycache__` are never copied.
+* **Locks.** `--update` refreshes refs across the graph. Otherwise a matching root manifest reuses locked commits. `build` writes `.lumiqo/apc.lock` in the directory after success; commit it to share pins. A remote root uses its published lock on first resolution and keeps subsequent locks under `$XDG_CACHE_HOME/apc/locks`. Git objects are cached under `$XDG_CACHE_HOME/apc/git` (default cache home `~/.cache`). `setup` writes no lock.
+* **Destinations.** `--dest` replaces the default directory of each command (data home defaults to `~/.local/share`). Unchanged payloads skip setup based on a stored digest; this assumes managed installs remain intact. To rebuild after changing external tools, move the old installation out of the way. Failed setup restores the prior installation, though external side effects remain. `setup` always reruns.
 
-Both commands take flags before the optional root (default current directory). Use `apc install -h` or `apc build -h` for flags. Diagnostics on stderr list selected repos and the winner for each exposed name.
+## Links
 
-* Local roots must be Git working tree roots. Identity comes from origin, falling back to `local/workspace/<directory>` when absent. Local snapshots include tracked files with working edits and non-ignored untracked files. Commit input files for reproducible distribution. Submodules are unsupported.
-* Remote roots accept `--version` (default `HEAD`). Identities use `domain/owner/repo`. HTTPS and `git@domain:owner/repo.git` spellings normalize to the same identity. Domains and GitHub paths are lowercased. Fetches use HTTPS with Git's configured authentication and URL rewrites.
-* `--update` refreshes refs across the graph. Otherwise a matching root manifest reuses locked commits. Local runs write `.lumiqo/apc.lock` after success. Commit it to share pins. A remote root uses its published lock on first resolution and keeps subsequent locks under `$XDG_CACHE_HOME/apc/locks`. Git objects are cached under `$XDG_CACHE_HOME/apc/git` (default cache home `~/.cache`).
-* `--dest` sets the local plugins directory. Default is `$XDG_DATA_HOME/apc/plugins` with data home defaulting to `~/.local/share`. Unchanged payloads skip setup based on a stored digest. This assumes managed installs remain intact. To rebuild after changing external tools, move the old installation out of the way. Failed setup restores the prior installation, though external side effects remain.
+A link replaces a repository everywhere for the current user. It is meant for developing several repositories together; ordinary builds never substitute local checkouts on their own.
+
+* `apc link DIR` requires `repo` in `DIR/.lumiqo/apc.yaml`. It first runs `apc setup DIR`: dependencies are composed under `$XDG_DATA_HOME/apc/dev` and DIR's own setup runs **in DIR**. Run `apc link` again after changing setup inputs; `apc setup DIR` reruns setup without changing links.
+* The link is a symlink `$XDG_DATA_HOME/apc/links/<identity> -> DIR`. Installations contain `repos/<identity> -> links/<identity>`, so edits in DIR, committed or not, are visible immediately, and relinking moves every installation at once. Adding or removing a skill or command needs another build or install. After `apc unlink` such installations no longer resolve the repository until they are rebuilt.
+* Builds and installs never run a linked repository's setup on the host. Images cannot follow host links: each image receives a snapshot of DIR (same file rules as `build`) and runs its setup during the image build. Editing DIR changes the image tag, so the next build or install rebuilds it.
+* A link wins over every requested version. The lock records the link's `tag` (or the requested version) without a commit and without checking the remote.
+* Setup in place resolves `..` against DIR, not against the composed `repos/` tree. Every setup command receives `APC_PLUGIN_ROOT`, the composed plugin root, and PATH includes the composed `bin`; use those instead of sibling paths.
 
 ## Discovering the plugin root
 
@@ -47,13 +50,13 @@ Use the returned root as the base directory for plugin files. For example, a con
 
 ```sh
 apc install --json --dest ./plugins github.com/lumiqo/myplugin
-# {"identity":"github.com/lumiqo/myplugin","root":"/work/plugins/github.com/lumiqo/myplugin"}
+# {"identity":"github.com/lumiqo/myplugin","image":"apc/github.com/lumiqo/myplugin:0123456789abcdef","root":"/work/plugins/github.com/lumiqo/myplugin"}
 root=$(apc path --dest ./plugins github.com/lumiqo/myplugin) || exit 1
 ```
 
-On success, `install --json` writes one JSON object to stdout, including when the installation is unchanged. Both `identity` (canonical repository ID) and `root` (absolute host path) are strings. Setup output and diagnostics go to stderr. The example assumes the working directory is `/work`.
+On success, `--json` writes one JSON object to stdout, including when the installation is unchanged. `identity` (canonical repository ID) and `root` (absolute host path) are strings; `root` is omitted with `--no-host`, and `image` is present when an image was built or reused. Setup output, Docker output and diagnostics go to stderr. The example assumes the working directory is `/work`.
 
-Pass the identity to `apc path <repo>`, including for local installs. The same repository URL normalization and destination defaults apply. Use the same `--dest` if supplied during installation. Lookup checks the local installation marker without fetching, accessing the Git cache or running setup. Success prints only the absolute root followed by a newline. A missing or unmanaged installation returns a nonzero status with empty stdout.
+Lookup with `apc path` applies the same normalization and destination defaults; add `--build` for `apc build` results and use the same `--dest` if supplied. It checks the installation marker without fetching, accessing the Git cache or running setup. Success prints only the absolute root followed by a newline. A missing or unmanaged installation returns a nonzero status with empty stdout.
 
 For images, read the **container** path from the final image label. Composer sets `org.lumiqot.agent-plugin.root` to `/opt/plugin` for both Dockerfile and `docker.base` builds.
 
@@ -67,6 +70,8 @@ Standard plugins can omit `.lumiqo/apc.yaml`. When present it accepts the follow
 
 ```yaml
 version: 1
+repo: github.com/lumiqo/myplugin
+tag: v1.2.0
 name: myplugin
 dependencies:
   - repo: github.com/example/tools
@@ -81,9 +86,10 @@ setup:
   - .venv/bin/pip install -r requirements.txt
 ```
 
+* `repo` is the identity of a local checkout for `build`, `setup` and `link`. `tag` is the ref a lock records while the checkout is linked.
 * `name` overrides the root plugin.json name. Otherwise Composer retains that name or generates one from the repository name. The standard manifest's release version is independent of the extension schema version.
 * Each dependency has a repo and an optional Git tag, branch, full commit ID or default HEAD. Use exact Git spellings. Among compatible SemVer tags Composer takes the highest requested minimum in the same major, including major zero. It recomputes reachable requirements after upgrades. Different majors, distinct incomparable refs, cycles and unstable selections fail. There are no range expressions or searches for newer releases.
-* The JSON lock records schema version, a digest of parsed root inputs and ordered repo/ref/commit pins. A local root uses WORKTREE without a commit because local changes are included. Its snapshot content participates in the installation digest. A dependency's own lock does not override the root graph.
+* The JSON lock records schema version, a digest of parsed root inputs and ordered repo/ref/commit pins. A local root uses WORKTREE without a commit because local changes are included; a linked repository uses its tag without a commit. Its snapshot content participates in the installation digest. A dependency's own lock does not override the root graph.
 * Precedence follows a stable topological order. Parents precede all their dependencies. Among ready repos, breadth-first discovery in declaration order wins. For root → A, B and both A and B → C, the order is root, A, B, C. A wins over B and both win over C. C appears once. Ancestor constraints take priority when a sibling is itself shared.
 * Setup runs in reverse precedence order, each command in a fresh `/bin/sh -ec` in that source root. During setup, Composer prepends the composed bin directory to PATH with commands from repositories that have already finished initialization. Use ./bin/name for commands from the current repository. Provide tools such as uv, npm or Go in the target environment. Use relative paths. Generated environments may depend on the installation path or platform. Recreate them for a different target. Composer excludes `.venv`, `node_modules` and `__pycache__` from the payload.
 * Only root `harnesses` applies. Omission means unrestricted. Consumers can read it in the installed extension manifest. Composer supplies no harness adapters.
@@ -134,11 +140,11 @@ Server names are first-wins. Within a repo, mcp.json precedes .lumiqo/mcp.json. 
 
 ## Docker
 
-Select an image with `docker.base` or provide a root Dockerfile. Supplying both is an error. With neither, `apc build` starts from `ubuntu:24.04`. Composer ignores dependency Dockerfiles and dependency Docker settings.
+Select an image with `docker.base` or provide a root Dockerfile. Supplying both is an error. With neither, the image starts from `ubuntu:24.04`. Composer ignores dependency Dockerfiles and dependency Docker settings.
 
 ### Harness installation
 
-Set `docker.harnesses` to a list of names from `pi`, `claude` and `codex`. An empty or omitted list skips installation. The top-level `harnesses` field describes compatibility independently. Local `apc install` never installs harnesses.
+Set `docker.harnesses` to a list of names from `pi`, `claude` and `codex`. An empty or omitted list skips installation. The top-level `harnesses` field describes compatibility independently. Host installations never install harnesses.
 
 Before copying the plugin or running setup, Composer invokes one command as root with each requested name as a separate argument, for example `install-harness pi claude codex`. It provides a temporary HOME and appends `/opt/apc/bin` to PATH for that command only. The image needs `/bin/sh`, `mktemp` and `rm` for this step. Setup and runtime retain the original user, HOME and PATH.
 
@@ -154,7 +160,7 @@ Setup runs as the final image user and leaves WORKDIR intact. Composer first bui
 
 Build one platform at a time. The extra build and load can take time and disk space. Uncached Dockerfile commands may run twice. Keep inputs stable between passes and pin mutable bases by digest for reproducibility. Composer accepts numeric IDs or names containing ASCII letters, digits, underscores, dots and hyphens, with an optional `:group`. Named users and groups must resolve in the final stage. An unset USER uses Docker's default root ownership. Setup requires /bin/sh, ln and rm in the final stage.
 
-Buildx uses its normal cache and loads the result locally as `apc/<lowercase-identity>:<16-digit-payload-hash>` unless overridden with `--tag`. The tag identifies plugin inputs, not mutable base layers. Temporary contexts are removed on return. The image requires no Composer binary.
+Buildx uses its normal cache and loads the result locally as `apc/<lowercase-identity>:<16-digit-payload-hash>` (`apc-local/...` for `apc build`) unless overridden with `--tag`. The tag identifies plugin inputs, not mutable base layers; an existing image with that tag is reused, so rebuild a changed base with an explicit `--tag` or remove the image. Temporary contexts are removed on return. The image requires no Composer binary.
 
 ## Tests
 
@@ -165,6 +171,6 @@ APC_DOCKER_TEST=1 go test -count=1 ./...
 APC_HARNESS_TEST=1 go test -count=1 -run TestDockerFreshHarnesses ./...
 ```
 
-The default tests use local Git fixtures. The opt-in suite builds and runs both image variants using ubuntu:24.04 and removes its test tags.
+The default tests use local Git fixtures. The opt-in suite builds and runs both image variants and a linked repository using ubuntu:24.04 and removes its test tags.
 
 The separate `APC_HARNESS_TEST` downloads all three CLIs and runs their version commands as a non-root user.
