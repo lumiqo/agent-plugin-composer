@@ -22,7 +22,8 @@ const usage = `usage:
   apc setup [flags] [directory]           run setup in place for development
   apc link [directory]                    use a local directory for its identity in later builds and installs
   apc unlink [domain/owner/repo]          remove a link (default: the identity of the current directory)
-  apc list                                show links
+  apc list [--json] [--host [--dest directory]]  list plugin images and optional host installations
+  apc list --links                        show links
   apc path [--dest directory] [--build] domain/owner/repo
   apc inspect [--version ref] [--no-links] domain/owner/repo
                                           print identity, commit and image use without running setup`
@@ -984,11 +985,7 @@ func unlink(args []string) error {
 	return nil
 }
 
-func list(args []string) error {
-	flags := flag.NewFlagSet("list", flag.ContinueOnError)
-	if e := flags.Parse(args); e != nil {
-		return e
-	}
+func listLinks() error {
 	data, e := dataHome()
 	if e != nil {
 		return e

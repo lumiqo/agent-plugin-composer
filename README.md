@@ -15,7 +15,8 @@ Build with Go 1.26 or later. Composer uses Git, GNU cp and /bin/sh. Setup also u
 | `apc setup [flags] [directory]` | a local directory, used in place | `$XDG_DATA_HOME/apc/dev/<identity>`; setup runs in the directory |
 | `apc link [directory]` | a local directory | runs `apc setup`, then uses the directory for its identity in every later build, install and setup |
 | `apc unlink [domain/owner/repo]` | | removes a link (default: the identity of the current directory) |
-| `apc list` | | prints `identity -> directory` for each link, marking missing directories |
+| `apc list [--json] [--host [--dest dir]]` | | lists local plugin images and optionally host installations |
+| `apc list --links` | | prints `identity -> directory` for each link, marking missing directories |
 | `apc path [--dest dir] [--build] domain/owner/repo` | | finds only unversioned `--host` installations from `install` or (`--build`) `build` |
 | `apc inspect [--version ref] [--no-links] domain/owner/repo` | the remote repository | prints JSON with `identity`, `commit` and `docker` without running setup |
 
@@ -47,6 +48,14 @@ A program that runs plugins on behalf of someone else can use these flags with `
 * `--user UID:GID` makes a numeric user own `/opt/plugin`, run setup and become the image user. Use it when the container later runs as that user. HOME during setup is `/opt/plugin/.home`, because the runtime may replace the home directory.
 
 `apc inspect` reports `docker: true` when the root has `docker.base` or a Dockerfile. Pass its `commit` as `--version` to install exactly what was inspected.
+
+## Listing local plugins
+
+`apc list` reads local Docker image labels and inspection data without contacting Git repositories. Each tag gets a row with the plugin identity, image name and tag, short image ID and commit, creation time, size in bytes and mounts. Untagged labeled images appear as `<none>`. Older `apc/` and `apc-local/` tags without the label appear as `(no metadata)`. Use `apc list --links` for the previous link listing.
+
+`apc list --host` also finds installations under the default `plugins`, `builds` and `dev` directories. Add `--dest dir` to search another directory too. Versioned roots retain their hash suffix in the path. If Docker cannot list images, `--host` shows host installations alone with a warning. Without `--host` the command fails.
+
+`--json` returns an array sorted like the table, by identity and then newest first (using the installation marker time for hosts). An empty result is `[]`. Image objects contain the label fields (`identity`, `commit` when known, `skills`, `mcpServers`, `mounts`) plus `image`, full `id`, `created` and `size` in bytes. Legacy images have `"missingMetadata": true` in place of the label fields. Host objects contain `identity` and absolute `root`.
 
 ## Links
 

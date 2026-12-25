@@ -1,0 +1,103 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"strings"
+	"testing"
+)
+
+func listOutput(t *testing.T, args ...string) string {
+	t.Helper()
+	f, e := os.CreateTemp(t.TempDir(), "stdout")
+	must(t, e)
+	old := os.Stdout
+	os.Stdout = f
+	e = run(append([]string{"list"}, args...))
+	os.Stdout = old
+	must(t, f.Close())
+	must(t, e)
+	return read(t, f.Name())
+}
+
+func checkListed(t *testing.T, tag, id string) {
+	t.Helper()
+	var rows []listing
+	must(t, json.Unmarshal([]byte(listOutput(t, "--json")), &rows))
+	for _, r := range rows {
+		if r.Image == tag && r.Identity == id && r.ID != "" {
+			return
+		}
+	}
+	t.Fatalf("missing %s for %s", tag, id)
+}
+
+func TestListImages(t *testing.T) {
+	d := fixture(t)
+	t.Setenv("PATH", d+"/bin")
+	put(t, d, "bin/docker", `#!/bin/sh
+case "$*" in
+ "image ls --quiet --no-trunc") echo "b a c a" ;;
+ "image inspect a b c") /bin/cat <<'END'
+[
+ {"Id":"sha256:1234567890abcdef","RepoTags":["other:tag","custom:two"],"Created":"2026-01-02T00:00:00Z","Size":12345,"Config":{"Labels":{"org.lumiqot.agent-plugin.metadata":"{\"identity\":\"example.org/org/x\",\"commit\":\"abcdefghijklmnop\",\"skills\":[\"review\"],\"mounts\":[\".cache/x\"],\"mcpServers\":{\"x\":{}}}"}}},
+ {"Id":"b","RepoTags":["apc/old:v1","ignored:latest","apc-local/old:v1"]},
+ {"Id":"c","RepoTags":["older:tag"],"Created":"2026-01-01T00:00:00Z","Config":{"Labels":{"org.lumiqot.agent-plugin.metadata":"{\"identity\":\"example.org/org/x\"}"}}}
+]
+END
+ ;;
+ *) exit 1 ;;
+esac
+`)
+	var rows []listing
+	must(t, json.Unmarshal([]byte(listOutput(t, "--json")), &rows))
+	if len(rows) != 5 || !rows[0].Missing || !rows[1].Missing || rows[2].Image != "custom:two" || rows[3].Image != "other:tag" || rows[4].Image != "older:tag" {
+		t.Fatal(rows)
+	}
+	r := rows[2]
+	if r.ID != "sha256:1234567890abcdef" || *r.Size != 12345 || r.Commit != "abcdefghijklmnop" || string(r.Skills) != `["review"]` || string(r.MCPServers) != `{"x":{}}` {
+		t.Fatal(r)
+	}
+	put(t, d, "data/apc/plugins/"+rootID+"/"+installMarker, "hash")
+	must(t, json.Unmarshal([]byte(listOutput(t, "--host", "--json")), &rows))
+	if len(rows) != 6 || rows[2].Root != d+"/data/apc/plugins/"+rootID || rows[3].Image != "custom:two" {
+		t.Fatal(rows)
+	}
+	table := listOutput(t)
+	for _, want := range []string{"(no metadata)", "1234567890ab", "abcdefghijkl", ".cache/x", "2026-01-02", "12345"} {
+		if !strings.Contains(table, want) {
+			t.Fatal(table)
+		}
+	}
+	if strings.Contains(table, "abcdefghijklmnop") || strings.Contains(table, "ignored:latest") {
+		t.Fatal(table)
+	}
+}
+
+func TestListHost(t *testing.T) {
+	d := fixture(t)
+	t.Setenv("PATH", d+"/bin")
+	put(t, d, "bin/docker", "#!/bin/sh\nexit 0\n")
+	if got := listOutput(t, "--json"); got != "[]\n" {
+		t.Fatal(got)
+	}
+	put(t, d, "bin/docker", "#!/bin/sh\nexit 1\n")
+	if e := run([]string{"list"}); e == nil || !strings.Contains(e.Error(), "docker") {
+		t.Fatal(e)
+	}
+	for _, dir := range []string{"data/apc/builds", "data/apc/plugins", "data/apc/dev", "extra"} {
+		put(t, d, dir+"/"+rootID+"@0123456789abcdef/"+installMarker, "hash")
+	}
+	put(t, d, "extra/example.org/org/unmanaged/file", "")
+	put(t, d, "extra/example.org/org/a/"+installMarker, "hash")
+	var rows []listing
+	must(t, json.Unmarshal([]byte(listOutput(t, "--host", "--dest", d+"/extra", "--json")), &rows))
+	if len(rows) != 5 || rows[0].Root != d+"/extra/example.org/org/a" {
+		t.Fatal(rows)
+	}
+	for _, r := range rows[1:] {
+		if r.Identity != rootID || !strings.HasSuffix(r.Root, "@0123456789abcdef") {
+			t.Fatal(r)
+		}
+	}
+}

@@ -166,6 +166,7 @@ func TestDocker(t *testing.T) {
 			tag := fmt.Sprintf("apc-test-%d-%t", os.Getpid(), useFile)
 			defer exec.Command("docker", "image", "rm", tag).Run()
 			must(t, run([]string{"build", "--tag", tag, root}))
+			checkListed(t, tag+":latest", rootID)
 			label, e := exec.Command("docker", "image", "inspect", "--format", `{{index .Config.Labels "org.lumiqot.agent-plugin.root"}}`, tag).Output()
 			must(t, e)
 			if string(label) != "/opt/plugin\n" {
