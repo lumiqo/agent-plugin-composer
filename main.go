@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+
+	"go.yaml.in/yaml/v3"
 )
 
 const usage = `usage:
@@ -685,7 +687,7 @@ func assemble(cmd string, args []string) error {
 		if cmd == "build" {
 			prefix = "apc-local/"
 		}
-		meta, e := metadata(payload, order, id, root.Commit)
+		meta, e := metadata(payload, order, id, root.Commit, requestedRef(cmd, root))
 		if e != nil {
 			return e
 		}
@@ -702,7 +704,7 @@ func assemble(cmd string, args []string) error {
 		}
 	}
 	if machine {
-		out, e := describe(payload, order)
+		out, e := describe(payload, order, requestedRef(cmd, root))
 		if e != nil {
 			return e
 		}
@@ -723,7 +725,7 @@ func assemble(cmd string, args []string) error {
 
 // describe lists what the plugin exposes, for clients that cannot read an
 // installation inside an image.
-func describe(payload string, order []*node) (map[string]any, error) {
+func describe(payload string, order []*node, ref string) (map[string]any, error) {
 	mcp, e := document(filepath.Join(payload, "mcp.json"))
 	if e != nil {
 		return nil, e
@@ -736,15 +738,50 @@ func describe(payload string, order []*node) (map[string]any, error) {
 	for _, entry := range entries {
 		skills = append(skills, entry.Name())
 	}
-	return map[string]any{"skills": skills, "mcpServers": mcp["mcpServers"], "mounts": mounts(order)}, nil
+	out := map[string]any{"skills": skills, "mcpServers": mcp["mcpServers"], "mounts": mounts(order)}
+	for k, v := range rootInfo(payload) {
+		out[k] = v
+	}
+	if ref != "" {
+		out["ref"] = ref
+	}
+	return out, nil
+}
+
+// rootInfo reads name, description, version and harnesses of the composed root
+// from payload (an installation or the composed tree). Absent values are omitted.
+func rootInfo(payload string) map[string]any {
+	out := map[string]any{}
+	if plugin, e := document(filepath.Join(payload, "plugin.json")); e == nil {
+		for _, k := range []string{"name", "description", "version"} {
+			if s, ok := plugin[k].(string); ok && s != "" {
+				out[k] = s
+			}
+		}
+	}
+	if b, e := os.ReadFile(filepath.Join(payload, ".lumiqo/apc.yaml")); e == nil {
+		var m struct{ Harnesses []string }
+		if yaml.Unmarshal(b, &m) == nil && len(m.Harnesses) > 0 {
+			out["harnesses"] = m.Harnesses
+		}
+	}
+	return out
+}
+
+// requestedRef is the ref recorded for a remote root; local and linked roots have none.
+func requestedRef(cmd string, root *node) string {
+	if cmd != "install" || root.live != "" {
+		return ""
+	}
+	return root.Ref
 }
 
 // metadataLabel holds the description of an image, so that clients can use
 // the image without Composer.
 const metadataLabel = "org.lumiqot.agent-plugin.metadata"
 
-func metadata(payload string, order []*node, id, commit string) (string, error) {
-	out, e := describe(payload, order)
+func metadata(payload string, order []*node, id, commit, ref string) (string, error) {
+	out, e := describe(payload, order, ref)
 	if e != nil {
 		return "", e
 	}

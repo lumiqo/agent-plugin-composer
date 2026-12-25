@@ -17,11 +17,16 @@ import (
 )
 
 type imageMetadata struct {
-	Identity   string          `json:"identity,omitempty"`
-	Commit     string          `json:"commit,omitempty"`
-	Skills     json.RawMessage `json:"skills,omitempty"`
-	MCPServers json.RawMessage `json:"mcpServers,omitempty"`
-	Mounts     []string        `json:"mounts,omitzero"`
+	Identity    string          `json:"identity,omitempty"`
+	Name        string          `json:"name,omitempty"`
+	Description string          `json:"description,omitempty"`
+	Version     string          `json:"version,omitempty"`
+	Ref         string          `json:"ref,omitempty"`
+	Harnesses   []string        `json:"harnesses,omitempty"`
+	Commit      string          `json:"commit,omitempty"`
+	Skills      json.RawMessage `json:"skills,omitempty"`
+	MCPServers  json.RawMessage `json:"mcpServers,omitempty"`
+	Mounts      []string        `json:"mounts,omitzero"`
 }
 
 type listing struct {
@@ -97,6 +102,23 @@ func listImages(host bool) ([]listing, error) {
 	return rows, nil
 }
 
+// hostRef returns the requested root ref recorded in the installed lock,
+// omitted for local builds and linked roots.
+func hostRef(root, id string) string {
+	if fi, e := os.Lstat(filepath.Join(root, "repos", id)); e != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return ""
+	}
+	b, e := os.ReadFile(filepath.Join(root, ".lumiqo/apc.lock"))
+	if e != nil {
+		return ""
+	}
+	var l lock
+	if json.Unmarshal(b, &l) != nil || len(l.Order) == 0 || l.Order[0].Repo != id || l.Order[0].Ref == "WORKTREE" {
+		return ""
+	}
+	return l.Order[0].Ref
+}
+
 var versionSuffix = regexp.MustCompile(`@[0-9a-f]{16}$`)
 
 // scanHosts finds installations below base.
@@ -125,6 +147,7 @@ func scanHosts(base string) ([]listing, error) {
 			return filepath.SkipDir
 		}
 		info, e := os.Lstat(filepath.Join(path, installMarker))
+		var mtime time.Time
 		if os.IsNotExist(e) {
 			return filepath.SkipDir
 		}
@@ -132,7 +155,15 @@ func scanHosts(base string) ([]listing, error) {
 			return e
 		}
 		if info.Mode().IsRegular() {
-			rows = append(rows, listing{imageMetadata: imageMetadata{Identity: id}, Root: path, date: info.ModTime()})
+			mtime = info.ModTime()
+			meta := imageMetadata{Identity: id}
+			details := rootInfo(path)
+			meta.Name, _ = details["name"].(string)
+			meta.Description, _ = details["description"].(string)
+			meta.Version, _ = details["version"].(string)
+			meta.Harnesses, _ = details["harnesses"].([]string)
+			meta.Ref = hostRef(path, id)
+			rows = append(rows, listing{imageMetadata: meta, Root: path, date: mtime})
 		}
 		return filepath.SkipDir
 	})

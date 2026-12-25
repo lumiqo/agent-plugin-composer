@@ -717,3 +717,24 @@ func TestDockerLink(t *testing.T) {
 		t.Fatal("edit did not produce a new image")
 	}
 }
+
+func TestRootInfo(t *testing.T) {
+	d := fixture(t)
+	root := repo(t, d, "root", "harnesses: [codex]\n")
+	put(t, root, "plugin.json", `{"name":"demo","description":"A demo","version":"2.0.0"}`)
+	commit(t, root)
+	g(t, root, "tag", "v2.0.0")
+	check := func(out map[string]any, ref string) {
+		t.Helper()
+		if out["name"] != "demo" || out["description"] != "A demo" || out["version"] != "2.0.0" || out["harnesses"].([]any)[0] != "codex" || out["ref"] != ref && (ref != "" || out["ref"] != nil) {
+			t.Fatal(out)
+		}
+	}
+	check(output(t, "build", "--json", "--host", "--no-image", root), "")
+	check(output(t, "install", "--json", "--host", "--no-image", "--version", "v2.0.0", rootID), "v2.0.0")
+	meta, e := metadata(d+"/data/apc/plugins/"+rootID, []*node{{}}, rootID, "", "v2.0.0")
+	must(t, e)
+	if !strings.Contains(meta, `"ref":"v2.0.0"`) || !strings.Contains(meta, `"name":"demo"`) {
+		t.Fatal(meta)
+	}
+}

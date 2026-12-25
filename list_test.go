@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -99,5 +100,26 @@ func TestListHost(t *testing.T) {
 		if r.Identity != rootID || !strings.HasSuffix(r.Root, "@0123456789abcdef") {
 			t.Fatal(r)
 		}
+	}
+}
+
+func TestListHostRootInfo(t *testing.T) {
+	d := fixture(t)
+	t.Setenv("PATH", d+"/bin")
+	put(t, d, "bin/docker", "#!/bin/sh\nexit 0\n")
+	base := "data/apc/plugins/" + rootID
+	put(t, d, base+"/"+installMarker, "hash")
+	put(t, d, base+"/plugin.json", `{"name":"demo","description":"A demo","version":"1.2.3"}`)
+	put(t, d, base+"/.lumiqo/apc.yaml", "version: 1\nharnesses: [codex, claude]\n")
+	put(t, d, base+"/.lumiqo/apc.lock", `{"version":1,"input":"x","order":[{"repo":"`+rootID+`","ref":"v1.0.0"}]}`)
+	put(t, d, base+"/repos/"+rootID+"/f", "")
+	var rows []listing
+	must(t, json.Unmarshal([]byte(listOutput(t, "--host", "--json")), &rows))
+	if len(rows) != 1 {
+		t.Fatal(rows)
+	}
+	r := rows[0]
+	if r.Name != "demo" || r.Description != "A demo" || r.Version != "1.2.3" || r.Ref != "v1.0.0" || !slices.Equal(r.Harnesses, []string{"codex", "claude"}) {
+		t.Fatal(r)
 	}
 }

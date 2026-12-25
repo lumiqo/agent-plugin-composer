@@ -56,7 +56,7 @@ A program that runs plugins on behalf of someone else can use these flags with `
 
 `apc list --host` also finds installations under the default `plugins`, `builds` and `dev` directories. Add `--dest dir` to search another directory too. Versioned roots retain their hash suffix in the path. If Docker cannot list images, `--host` shows host installations alone with a warning. Without `--host` the command fails.
 
-`--json` returns an array sorted like the table, by identity and then newest first (using the installation marker time for hosts). An empty result is `[]`. Image objects contain the label fields (`identity`, `commit` when known, `skills`, `mcpServers`, `mounts`) plus `image`, full `id`, `created` and `size` in bytes. Legacy images have `"missingMetadata": true` in place of the label fields. Host objects contain `identity` and absolute `root`.
+`--json` returns an array sorted like the table, by identity and then newest first (using the installation marker time for hosts). An empty result is `[]`. Image objects contain the label fields (`identity`, `name`, `description`, `version`, `ref` and `harnesses` when known, `commit` when known, `skills`, `mcpServers`, `mounts`) plus `image`, full `id`, `created` and `size` in bytes. Legacy images have `"missingMetadata": true` in place of the label fields. Host objects contain `identity`, absolute `root` and, read from the installation, `name`, `description`, `version`, `ref` and `harnesses` when available. Images built before these fields existed simply lack them.
 
 ## Removing plugins
 
@@ -92,7 +92,7 @@ For images, read the **container** path from the final image label. Composer set
 docker image inspect --format '{{index .Config.Labels "org.lumiqot.agent-plugin.root"}}' myplugin:dev
 ```
 
-The label `org.lumiqot.agent-plugin.metadata` holds the JSON object that `--json` prints, without `root` and `image`: `identity`, `commit` when known, `skills`, `mcpServers` and `mounts`. A client can use the image without Composer.
+The label `org.lumiqot.agent-plugin.metadata` holds the JSON object that `--json` prints, without `root` and `image`: `identity`, `commit` when known, `skills`, `mcpServers` and `mounts`, plus `name`, `description` and `version` from the composed root `plugin.json` (each omitted when absent), `ref` (the requested `--version` ref of a remote root; omitted for local and linked roots) and `harnesses` from the root `.lumiqo/apc.yaml` (omitted when not set). Images built earlier lack the new fields. A client can use the image without Composer.
 
 ### Host installations
 
@@ -104,7 +104,7 @@ apc install --host --json --dest ./plugins github.com/lumiqo/myplugin
 root=$(apc path --dest ./plugins github.com/lumiqo/myplugin) || exit 1
 ```
 
-On success, `--json` writes one JSON object to stdout, including when the installation is unchanged. `identity` (canonical repository ID) and `root` (absolute host path) are strings; `install` and `build` include `root` only with `--host`, and `image` is present when an image was built or reused. `commit` is the root commit (omitted for local and linked roots), `skills` lists the exposed skill names, `mcpServers` is the map from the composed mcp.json, and `mounts` lists the home-relative directories of every repository, sorted and without duplicates. Setup output, Docker output and diagnostics go to stderr. The example assumes the working directory is `/work`.
+On success, `--json` writes one JSON object to stdout, including when the installation is unchanged. `identity` (canonical repository ID) and `root` (absolute host path) are strings; `install` and `build` include `root` only with `--host`, and `image` is present when an image was built or reused. `commit` is the root commit (omitted for local and linked roots), `skills` lists the exposed skill names, `mcpServers` is the map from the composed mcp.json, and `mounts` lists the home-relative directories of every repository, sorted and without duplicates. `name`, `description`, `version`, `ref` and `harnesses` are described above and appear only when known. Setup output, Docker output and diagnostics go to stderr. The example assumes the working directory is `/work`.
 
 Lookup with `apc path` applies the same normalization and destination defaults; add `--build` for `apc build` results and use the same `--dest` if supplied. It checks the installation marker without fetching, accessing the Git cache or running setup. Success prints only the absolute root followed by a newline. A missing or unmanaged installation returns a nonzero status with empty stdout.
 
