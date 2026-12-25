@@ -24,6 +24,10 @@ const usage = `usage:
   apc unlink [domain/owner/repo]          remove a link (default: the identity of the current directory)
   apc list [--json] [--host [--dest directory]]  list plugin images and optional host installations
   apc list --links                        show links
+  apc remove [--dry-run] [--json] [--keep-latest] target
+                                          remove an image (tag or ID) or every image of an identity
+  apc remove [--dry-run] [--json] [--keep-latest] --host [--build] [--dest directory] identity[@hash]
+                                          remove host installations
   apc path [--dest directory] [--build] domain/owner/repo
   apc inspect [--version ref] [--no-links] domain/owner/repo
                                           print identity, commit and image use without running setup`
@@ -330,6 +334,8 @@ func run(args []string) error {
 		return unlink(args[1:])
 	case "list":
 		return list(args[1:])
+	case "remove":
+		return remove(args[1:])
 	case "path":
 		return path(args[1:])
 	case "inspect":

@@ -99,6 +99,46 @@ func listImages(host bool) ([]listing, error) {
 
 var versionSuffix = regexp.MustCompile(`@[0-9a-f]{16}$`)
 
+// scanHosts finds installations below base.
+func scanHosts(base string) ([]listing, error) {
+	var rows []listing
+	e := filepath.WalkDir(base, func(path string, d fs.DirEntry, e error) error {
+		if os.IsNotExist(e) {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if !d.IsDir() || path == base {
+			return nil
+		}
+		rel, e := filepath.Rel(base, path)
+		if e != nil {
+			return e
+		}
+		if strings.Count(rel, "/") < 2 {
+			return nil
+		}
+		// Stop at domain/owner/repo, before entering any payload.
+		id := versionSuffix.ReplaceAllString(rel, "")
+		if !identity.MatchString(id) {
+			return filepath.SkipDir
+		}
+		info, e := os.Lstat(filepath.Join(path, installMarker))
+		if os.IsNotExist(e) {
+			return filepath.SkipDir
+		}
+		if e != nil {
+			return e
+		}
+		if info.Mode().IsRegular() {
+			rows = append(rows, listing{imageMetadata: imageMetadata{Identity: id}, Root: path, date: info.ModTime()})
+		}
+		return filepath.SkipDir
+	})
+	return rows, e
+}
+
 func listHosts(dest string) ([]listing, error) {
 	dirs := []string{}
 	for _, cmd := range []string{"install", "build", "setup"} {
@@ -122,43 +162,11 @@ func listHosts(dest string) ([]listing, error) {
 			continue
 		}
 		seen[base] = true
-		e = filepath.WalkDir(base, func(path string, d fs.DirEntry, e error) error {
-			if os.IsNotExist(e) {
-				return nil
-			}
-			if e != nil {
-				return e
-			}
-			if !d.IsDir() || path == base {
-				return nil
-			}
-			rel, e := filepath.Rel(base, path)
-			if e != nil {
-				return e
-			}
-			if strings.Count(rel, "/") < 2 {
-				return nil
-			}
-			// Stop at domain/owner/repo, before entering any payload.
-			id := versionSuffix.ReplaceAllString(rel, "")
-			if !identity.MatchString(id) {
-				return filepath.SkipDir
-			}
-			info, e := os.Lstat(filepath.Join(path, installMarker))
-			if os.IsNotExist(e) {
-				return filepath.SkipDir
-			}
-			if e != nil {
-				return e
-			}
-			if info.Mode().IsRegular() {
-				rows = append(rows, listing{imageMetadata: imageMetadata{Identity: id}, Root: path, date: info.ModTime()})
-			}
-			return filepath.SkipDir
-		})
+		found, e := scanHosts(base)
 		if e != nil {
 			return nil, e
 		}
+		rows = append(rows, found...)
 	}
 	return rows, nil
 }

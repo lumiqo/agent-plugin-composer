@@ -17,6 +17,7 @@ Build with Go 1.26 or later. Composer uses Git, GNU cp and /bin/sh. Setup also u
 | `apc unlink [domain/owner/repo]` | | removes a link (default: the identity of the current directory) |
 | `apc list [--json] [--host [--dest dir]]` | | lists local plugin images and optionally host installations |
 | `apc list --links` | | prints `identity -> directory` for each link, marking missing directories |
+| `apc remove [flags] target` | | removes plugin images or host installations that apc created |
 | `apc path [--dest dir] [--build] domain/owner/repo` | | finds only unversioned `--host` installations from `install` or (`--build`) `build` |
 | `apc inspect [--version ref] [--no-links] domain/owner/repo` | the remote repository | prints JSON with `identity`, `commit` and `docker` without running setup |
 
@@ -56,6 +57,22 @@ A program that runs plugins on behalf of someone else can use these flags with `
 `apc list --host` also finds installations under the default `plugins`, `builds` and `dev` directories. Add `--dest dir` to search another directory too. Versioned roots retain their hash suffix in the path. If Docker cannot list images, `--host` shows host installations alone with a warning. Without `--host` the command fails.
 
 `--json` returns an array sorted like the table, by identity and then newest first (using the installation marker time for hosts). An empty result is `[]`. Image objects contain the label fields (`identity`, `commit` when known, `skills`, `mcpServers`, `mounts`) plus `image`, full `id`, `created` and `size` in bytes. Legacy images have `"missingMetadata": true` in place of the label fields. Host objects contain `identity` and absolute `root`.
+
+## Removing plugins
+
+`apc remove` deletes what apc created and nothing else. It never touches `links/` (use `apc unlink`) and refuses images without the apc metadata label and directories without an installation marker.
+
+```sh
+apc remove apc/github.com/lumiqo/myplugin:0123456789abcdef   # an image by tag, full ID or short ID
+apc remove --keep-latest github.com/lumiqo/myplugin          # every image of an identity but the newest
+apc remove --host github.com/lumiqo/myplugin                 # unversioned and versioned installations
+apc remove --host --build --dest ./builds github.com/lumiqo/myplugin@0123456789abcdef
+```
+
+* **Images.** The target is a tag (`apc/...`, `apc-local/...` or any other tag of a labeled image), a full or short image ID, or an identity, which selects every image with that identity (all tags, including untagged images). `--keep-latest` with an identity keeps the newest image. Removal is never forced: if a container still uses the image, Docker's error is reported and the command fails.
+* **Host installations.** With `--host`, the target is `<identity>`, which selects the unversioned root and every `<identity>@<hash>` root, or one `<identity>@<hash>`. Roots come from `$XDG_DATA_HOME/apc/plugins`, or `builds` with `--build`; `--dest` replaces that directory. `--keep-latest` keeps the most recently installed root of the identity. Empty parent directories are pruned. `dev` is not touched.
+* **Output.** `--dry-run` prints what would be removed and changes nothing. `--json` prints an array of removed items using the `apc list --json` fields: `identity`, `image` and `id` for images, `identity` and `root` for installations. With `--dry-run` it lists the would-be removals. A missing target prints an error and exits nonzero. If a removal fails midway, the items removed so far are printed before the error.
+* **Callers check usage.** apc knows nothing about Worker Profiles, Issues or running containers. A caller must verify that an image or installation is unused before removing it.
 
 ## Links
 
