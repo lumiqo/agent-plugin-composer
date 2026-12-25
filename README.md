@@ -1,8 +1,8 @@
 # Agent Plugin Composer
 
-`apc` combines Git repositories into one [Agent Plugin](https://agent-plugins.org/specification) on Linux. It installs the plugin on the host and builds an image containing the same plugin. A separate client handles execution, harness selection and MCP connections.
+`apc` combines Git repositories into one [Agent Plugin](https://agent-plugins.org/specification) on Linux. It builds a Docker image by default. Add `--host` to install the plugin locally too. A separate client handles execution, harness selection and MCP connections.
 
-**Use trusted repositories only.** Review transitive setup commands, Dockerfiles, lock changes and the files you package. Local setup runs with your permissions. The plugin payload intentionally bypasses Docker ignore rules. Keep secrets outside the source snapshot.
+**Use trusted repositories only.** Review transitive setup commands, Dockerfiles, lock changes and the files you package. Host setup runs with your permissions. The plugin payload intentionally bypasses Docker ignore rules. Keep secrets outside the source snapshot.
 
 ## Commands
 
@@ -10,37 +10,39 @@ Build with Go 1.26 or later. Composer uses Git, GNU cp and /bin/sh. Setup also u
 
 | command | root | result |
 |---|---|---|
-| `apc install [flags] domain/owner/repo` | the remote repository; the working directory is never read | `$XDG_DATA_HOME/apc/plugins/<identity>` and image `apc/<identity>:<hash>` |
-| `apc build [flags] [directory]` | a local directory (default `.`) | `$XDG_DATA_HOME/apc/builds/<identity>` and image `apc-local/<identity>:<hash>` |
+| `apc install [flags] domain/owner/repo` | the remote repository; the working directory is never read | `apc/<identity>:<hash>` |
+| `apc build [flags] [directory]` | a local directory (default `.`) | `apc-local/<identity>:<hash>` |
 | `apc setup [flags] [directory]` | a local directory, used in place | `$XDG_DATA_HOME/apc/dev/<identity>`; setup runs in the directory |
 | `apc link [directory]` | a local directory | runs `apc setup`, then uses the directory for its identity in every later build, install and setup |
 | `apc unlink [domain/owner/repo]` | | removes a link (default: the identity of the current directory) |
 | `apc list` | | prints `identity -> directory` for each link, marking missing directories |
-| `apc path [--dest dir] [--build] domain/owner/repo` | | prints an installation or (`--build`) build root |
+| `apc path [--dest dir] [--build] domain/owner/repo` | | finds only unversioned `--host` installations from `install` or (`--build`) `build` |
 | `apc inspect [--version ref] [--no-links] domain/owner/repo` | the remote repository | prints JSON with `identity`, `commit` and `docker` without running setup |
 
 ```sh
 go build -o /tmp/apc .
 /tmp/apc install --version v1.2.0 github.com/lumiqo/myplugin
-/tmp/apc install --no-image --dest ./plugins github.com/lumiqo/myplugin
 cd ~/src/myplugin && /tmp/apc build
+/tmp/apc build --host         # image and host installation
+/tmp/apc install --host --no-image --dest ./plugins github.com/lumiqo/myplugin
 /tmp/apc link ~/src/tools      # later builds and installs use this checkout for its identity
 /tmp/apc unlink github.com/lumiqo/tools
 ```
 
-`install` and `build` install on the host and build the image by default. Pass `--no-image` to skip the image, `--no-host` to skip the host installation (for setup that only works inside the image, such as commands from `docker.harnesses`), or `--tag` to name the image. Without `--tag`, an existing image with the same inputs is reused. Diagnostics on stderr list selected repos (`LINK <directory>` for links) and the winner for each exposed name.
+`install` and `build` run setup only inside the image build by default. Use `--tag` to name the image. Without `--tag`, an existing image with the same inputs is reused. Diagnostics on stderr list selected repos (`LINK <directory>` for links) and the winner for each exposed name.
 
 * **Identity.** Remote roots and dependencies use `domain/owner/repo`. HTTPS and `git@domain:owner/repo.git` spellings normalize to the same identity. Domains and GitHub paths are lowercased. A local directory takes its identity from `repo` in `.lumiqo/apc.yaml`, falling back to `local/workspace/<directory>`; Git remotes are not consulted. A fetched repository's own `repo` field is ignored (a mismatch is reported).
 * **Sources.** Fetches use HTTPS with Git's configured authentication and URL rewrites. A local directory inside a Git work tree contributes tracked files with working edits and non-ignored untracked files; any other directory contributes every file except `.git`. Submodules are unsupported. `.venv`, `node_modules` and `__pycache__` are never copied.
 * **Locks.** `--update` refreshes refs across the graph. Otherwise a matching root manifest reuses locked commits. `build` writes `.lumiqo/apc.lock` in the directory after success; commit it to share pins. A remote root uses its published lock on first resolution and keeps subsequent locks under `$XDG_CACHE_HOME/apc/locks`. Git objects are cached under `$XDG_CACHE_HOME/apc/git` (default cache home `~/.cache`). `setup` writes no lock.
-* **Destinations.** `--dest` replaces the default directory of each command (data home defaults to `~/.local/share`). Unchanged payloads skip setup based on a stored digest; this assumes managed installs remain intact. To rebuild after changing external tools, move the old installation out of the way. Failed setup restores the prior installation, though external side effects remain. `setup` always reruns.
+* **Host installation.** Add `--host` to also run setup locally, or `--host --no-image` for a host installation alone. Both `--no-image` and `--versioned` require `--host`. The legacy `--no-host` flag has no effect and conflicts with `--host`.
+* **Host destinations.** With `--host`, `install` writes to `$XDG_DATA_HOME/apc/plugins/<identity>` and `build` to `$XDG_DATA_HOME/apc/builds/<identity>`. `--dest` replaces the parent directory (data home defaults to `~/.local/share`). Unchanged payloads skip setup based on a stored digest; this assumes managed installs remain intact. To rebuild after changing external tools, move the old installation out of the way. Failed setup restores the prior installation, though external side effects remain. `setup` always reruns.
 
 ### Options for clients
 
 A program that runs plugins on behalf of someone else can use these flags with `install` and `build`:
 
 * `--no-links` ignores `apc link`, so unpublished work never replaces a published repository. `inspect` and `setup` accept it too.
-* `--versioned` installs on the host under `<identity>@<hash>` instead of `<identity>`. Different contents never replace each other, so running processes keep their files. `apc path` does not look these up; read `root` from `--json`. Composer does not remove old versions.
+* `--host --versioned` installs on the host under `<identity>@<hash>` instead of `<identity>`. Different contents never replace each other, so running processes keep their files. `apc path` does not look these up; read `root` from `--json`. Composer does not remove old versions.
 * `--base IMAGE` builds a plugin that declares no image on top of `IMAGE`. It fails before setup for a plugin with its own image.
 * `--user UID:GID` makes a numeric user own `/opt/plugin`, run setup and become the image user. Use it when the container later runs as that user. HOME during setup is `/opt/plugin/.home`, because the runtime may replace the home directory.
 
@@ -58,18 +60,6 @@ A link replaces a repository everywhere for the current user. It is meant for de
 
 ## Discovering the plugin root
 
-Use the returned root as the base directory for plugin files. For example, a consumer can read skills under `$root/skills` without knowing how Composer stores repositories.
-
-```sh
-apc install --json --dest ./plugins github.com/lumiqo/myplugin
-# {"commit":"…","identity":"github.com/lumiqo/myplugin","image":"apc/github.com/lumiqo/myplugin:0123456789abcdef","mcpServers":{},"mounts":[],"root":"/work/plugins/github.com/lumiqo/myplugin","skills":["review"]}
-root=$(apc path --dest ./plugins github.com/lumiqo/myplugin) || exit 1
-```
-
-On success, `--json` writes one JSON object to stdout, including when the installation is unchanged. `identity` (canonical repository ID) and `root` (absolute host path) are strings; `root` is omitted with `--no-host`, and `image` is present when an image was built or reused. `commit` is the root commit (omitted for local and linked roots), `skills` lists the exposed skill names, `mcpServers` is the map from the composed mcp.json, and `mounts` lists the home-relative directories of every repository, sorted and without duplicates. Setup output, Docker output and diagnostics go to stderr. The example assumes the working directory is `/work`.
-
-Lookup with `apc path` applies the same normalization and destination defaults; add `--build` for `apc build` results and use the same `--dest` if supplied. It checks the installation marker without fetching, accessing the Git cache or running setup. Success prints only the absolute root followed by a newline. A missing or unmanaged installation returns a nonzero status with empty stdout.
-
 For images, read the **container** path from the final image label. Composer sets `org.lumiqot.agent-plugin.root` to `/opt/plugin` for both Dockerfile and `docker.base` builds.
 
 ```sh
@@ -77,6 +67,20 @@ docker image inspect --format '{{index .Config.Labels "org.lumiqot.agent-plugin.
 ```
 
 The label `org.lumiqot.agent-plugin.metadata` holds the JSON object that `--json` prints, without `root` and `image`: `identity`, `commit` when known, `skills`, `mcpServers` and `mounts`. A client can use the image without Composer.
+
+### Host installations
+
+Use the returned root as the base directory for plugin files. For example, a consumer can read skills under `$root/skills` without knowing how Composer stores repositories.
+
+```sh
+apc install --host --json --dest ./plugins github.com/lumiqo/myplugin
+# {"commit":"…","identity":"github.com/lumiqo/myplugin","image":"apc/github.com/lumiqo/myplugin:0123456789abcdef","mcpServers":{},"mounts":[],"root":"/work/plugins/github.com/lumiqo/myplugin","skills":["review"]}
+root=$(apc path --dest ./plugins github.com/lumiqo/myplugin) || exit 1
+```
+
+On success, `--json` writes one JSON object to stdout, including when the installation is unchanged. `identity` (canonical repository ID) and `root` (absolute host path) are strings; `install` and `build` include `root` only with `--host`, and `image` is present when an image was built or reused. `commit` is the root commit (omitted for local and linked roots), `skills` lists the exposed skill names, `mcpServers` is the map from the composed mcp.json, and `mounts` lists the home-relative directories of every repository, sorted and without duplicates. Setup output, Docker output and diagnostics go to stderr. The example assumes the working directory is `/work`.
+
+Lookup with `apc path` applies the same normalization and destination defaults; add `--build` for `apc build` results and use the same `--dest` if supplied. It checks the installation marker without fetching, accessing the Git cache or running setup. Success prints only the absolute root followed by a newline. A missing or unmanaged installation returns a nonzero status with empty stdout.
 
 ## Optional extension manifest
 

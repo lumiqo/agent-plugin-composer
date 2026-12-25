@@ -41,7 +41,7 @@ func TestInspectAndVersioned(t *testing.T) {
 		t.Fatal("inspect ran setup")
 	}
 	install := func(version string) map[string]any {
-		return output(t, "install", "--json", "--no-image", "--versioned", "--version", version, rootID)
+		return output(t, "install", "--json", "--host", "--no-image", "--versioned", "--version", version, rootID)
 	}
 	a := install(first["commit"].(string))
 	if a["commit"] != first["commit"] || a["skills"].([]any)[0] != "x" || a["mcpServers"].(map[string]any)["s"] == nil || !strings.Contains(a["root"].(string), rootID+"@") {
@@ -79,7 +79,7 @@ func TestInspectAndVersioned(t *testing.T) {
 func TestNoLinks(t *testing.T) {
 	d, _, work := linkFixture(t)
 	must(t, run([]string{"link", work}))
-	out := output(t, "install", "--json", "--no-image", "--no-links", rootID)
+	out := output(t, "install", "--json", "--host", "--no-image", "--no-links", rootID)
 	if out["root"] != d+"/data/apc/plugins/"+rootID || read(t, out["root"].(string)+"/skills/x/SKILL.md") != "remote" {
 		t.Fatal("link used", out)
 	}
@@ -94,7 +94,7 @@ func TestNoLinks(t *testing.T) {
 func TestImageOptions(t *testing.T) {
 	for _, args := range [][]string{
 		{"--user", "agent"}, {"--user", "1000"}, {"--base", "-v"}, {"--base", "a b"},
-		{"--no-image", "--base", "x"}, {"--no-image", "--user", "1:1"}, {"--no-host", "--versioned"},
+		{"--host", "--no-image", "--base", "x"}, {"--host", "--no-image", "--user", "1:1"}, {"--no-host", "--versioned"},
 	} {
 		if run(append(append([]string{"install"}, args...), rootID)) == nil {
 			t.Fatal("accepted", args)
@@ -134,5 +134,47 @@ func TestDockerBaseAndUser(t *testing.T) {
 	}
 	if image == build("--base", bases[1], "--user", "1234:1234") || image == build("--base", bases[0]) {
 		t.Fatal("base and user must change the tag")
+	}
+}
+
+func TestHostOptIn(t *testing.T) {
+	for _, cmd := range []string{"build", "install"} {
+		t.Run(cmd, func(t *testing.T) {
+			d := fixture(t)
+			root := repo(t, d, "root", "setup: ['echo ran >> \"$MARKER\"']\n")
+			commit(t, root)
+			if cmd == "install" {
+				root = rootID
+			}
+			put(t, d, "bin/docker", "#!/bin/sh\ntest \"$1 $2\" = 'buildx build' && echo built >> \"$BUILDS\"\n")
+			t.Setenv("PATH", d+"/bin:"+os.Getenv("PATH"))
+			t.Setenv("MARKER", d+"/marker")
+			t.Setenv("BUILDS", d+"/images")
+			for i, flag := range []string{"", "--no-host", "--host"} {
+				args := []string{cmd, "--json", "--user", "1000:1000", "--tag", "test:dev", "--dest", d + "/dest"}
+				if flag != "" {
+					args = append(args, flag)
+				}
+				out := output(t, append(args, root)...)
+				if out["image"] != "test:dev" || read(t, d+"/images") != strings.Repeat("built\n", i+1) {
+					t.Fatal(out)
+				}
+				path, ok := out["root"]
+				if flag == "--host" {
+					if path != d+"/dest/"+rootID || read(t, d+"/marker") != "ran\n" {
+						t.Fatal(out)
+					}
+				} else {
+					if ok {
+						t.Fatal(out)
+					}
+					for _, file := range []string{d + "/dest", d + "/marker"} {
+						if _, err := os.Stat(file); !os.IsNotExist(err) {
+							t.Fatalf("unexpected host write %s: %v", file, err)
+						}
+					}
+				}
+			}
+		})
 	}
 }

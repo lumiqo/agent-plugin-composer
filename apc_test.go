@@ -81,7 +81,7 @@ func TestInstall(t *testing.T) {
 	put(t, root, ".lumiqo/mcp.json", `{"mcpServers":{"legacy":{"command":"./testcmd","cwd":"bin"}}}`)
 	commit(t, root)
 	target := d + "/data/apc/builds/" + rootID
-	must(t, run([]string{"build", "--no-image", root}))
+	must(t, run([]string{"build", "--host", "--no-image", root}))
 	var l lock
 	must(t, json.Unmarshal([]byte(read(t, root+"/.lumiqo/apc.lock")), &l))
 	if len(l.Order) != 4 || l.Order[3].Ref != "v1.2.0" {
@@ -91,16 +91,16 @@ func TestInstall(t *testing.T) {
 	put(t, a, "skills/x/SKILL.md", "updated")
 	commit(t, a)
 	put(t, target, "keep", "yes")
-	must(t, run([]string{"build", "--no-image", root}))
+	must(t, run([]string{"build", "--host", "--no-image", root}))
 	if read(t, target+"/keep") != "yes" || read(t, target+"/skills/x/SKILL.md") != "a" {
 		t.Fatal("lock or reuse")
 	}
-	must(t, run([]string{"build", "--no-image", "--update", root}))
+	must(t, run([]string{"build", "--host", "--no-image", "--update", root}))
 	if read(t, target+"/skills/x/SKILL.md") != "updated" {
 		t.Fatal("update")
 	}
 	put(t, root, ".lumiqo/apc.yaml", "version: 1\nrepo: "+rootID+"\nsetup: ['exit 42']\n")
-	if run([]string{"build", "--no-image", root}) == nil {
+	if run([]string{"build", "--host", "--no-image", root}) == nil {
 		t.Fatal("expected failure")
 	}
 	moved := d + "/moved"
@@ -119,7 +119,7 @@ func TestInstall(t *testing.T) {
 		t.Fatal(doc)
 	}
 	put(t, root, ".lumiqo/apc.yaml", "version: 1\nrepo: "+rootID+"\n")
-	must(t, run([]string{"build", "--no-image", root}))
+	must(t, run([]string{"build", "--host", "--no-image", root}))
 	if strings.Contains(read(t, root+"/.lumiqo/apc.lock"), "org/a") {
 		t.Fatal("stale dependencies")
 	}
@@ -136,7 +136,7 @@ func TestConflicts(t *testing.T) {
 	b := repo(t, d, "b", "dependencies: [{repo: example.org/org/a}]")
 	commit(t, b)
 	root := repo(t, d, "root", "dependencies: [{repo: example.org/org/a}]")
-	if e := run([]string{"build", "--no-image", root}); e == nil || !strings.Contains(e.Error(), "cycle") {
+	if e := run([]string{"build", "--host", "--no-image", root}); e == nil || !strings.Contains(e.Error(), "cycle") {
 		t.Fatal(e)
 	}
 }
@@ -224,16 +224,16 @@ func TestOfflineUpgrade(t *testing.T) {
 	commit(t, b)
 	root := repo(t, d, "root", "dependencies: [{repo: example.org/org/c, version: v1.0.0}, {repo: example.org/org/b}]")
 	commit(t, root)
-	must(t, run([]string{"build", "--no-image", root}))
+	must(t, run([]string{"build", "--host", "--no-image", root}))
 	commit(t, root)
 	// A clean remote install must use the published lock and skip the lower tag.
 	g(t, c, "tag", "-d", "v1.0.0")
 	t.Setenv("XDG_CACHE_HOME", d+"/empty")
-	must(t, run([]string{"install", "--no-image", "--dest", d + "/remote", rootID}))
+	must(t, run([]string{"install", "--host", "--no-image", "--dest", d + "/remote", rootID}))
 	for _, name := range []string{"root", "b", "c"} {
 		must(t, os.Rename(d+"/"+name+".git", d+"/"+name+".offline"))
 	}
-	must(t, run([]string{"install", "--no-image", "--dest", d + "/offline", rootID}))
+	must(t, run([]string{"install", "--host", "--no-image", "--dest", d + "/offline", rootID}))
 	if read(t, d+"/offline/"+rootID+"/repos/example.org/org/c/selected") != "higher" {
 		t.Fatal("missing upgrade")
 	}
@@ -258,20 +258,23 @@ func TestInvalidInputs(t *testing.T) {
 	}
 	check("expected domain/owner/repo", "install")
 	check("nothing to do", "build", "--no-image", "--no-host")
+	check("--no-image requires --host", "build", "--no-image")
+	check("--versioned requires --host", "build", "--versioned")
+	check("--host and --no-host", "build", "--host", "--no-host")
 	put(t, root, ".lumiqo/apc.yaml", "version: 1\nrepo: not-an-identity\n")
-	check("repo", "build", "--no-image")
+	check("repo", "build", "--host", "--no-image")
 	put(t, root, ".lumiqo/apc.yaml", "version: 1\ndocker: {harnesses: [unknown]}\n")
 	check("unsupported docker.harnesses", "build")
 	put(t, root, "Dockerfile", "FROM scratch")
 	put(t, root, ".lumiqo/apc.yaml", "version: 1\ndocker: {base: scratch}\n")
 	check("ambiguous", "build")
 	put(t, root, "plugin.json", `{"name":"bad name"}`)
-	check("plugin.json", "build", "--no-image")
+	check("plugin.json", "build", "--host", "--no-image")
 	put(t, root, "plugin.json", `{"name":"valid"}`)
 	put(t, root, "mcp.json", `{"mcpServers":{"x":{"type":"stdio","command":"./../../escape"}}}`)
-	check("escapes", "build", "--no-image")
+	check("escapes", "build", "--host", "--no-image")
 	must(t, os.Symlink("../outside", root+"/link"))
-	check("external link", "build", "--no-image")
+	check("external link", "build", "--host", "--no-image")
 }
 
 func TestRebase(t *testing.T) {
@@ -296,7 +299,7 @@ func TestDiscovery(t *testing.T) {
 	src := repo(t, d, "root", "setup: ['echo setup && echo ran >> runs']\n")
 	for _, custom := range []bool{false, true} {
 		target := d + "/data/apc/builds/" + rootID
-		installArgs := []string{"build", "--json", "--no-image"}
+		installArgs := []string{"build", "--json", "--host", "--no-image"}
 		pathArgs := []string{"path", "--build"}
 		if custom {
 			target = d + "/custom plugins/" + rootID
@@ -367,7 +370,7 @@ setup:
 	}
 	target := d + "/data/apc/builds/" + rootID
 	for i := 0; i < 2; i++ {
-		must(t, run([]string{"build", "--no-image", root}))
+		must(t, run([]string{"build", "--host", "--no-image", root}))
 		for name, repo := range map[string]string{"generated": "dep", "shared": "mid", "new": "root"} {
 			link, err := os.Readlink(target + "/bin/" + name)
 			must(t, err)
@@ -444,12 +447,12 @@ func TestMounts(t *testing.T) {
 	commit(t, dep)
 	root := repo(t, d, "root", "dependencies: [{repo: example.org/org/c}]\nmounts: [.local/share/root]\n")
 	commit(t, root)
-	out := output(t, "build", "--json", "--no-image", root)
+	out := output(t, "build", "--json", "--host", "--no-image", root)
 	if got := out["mounts"].([]any); len(got) != 2 || got[0] != ".cache/dep" || got[1] != ".local/share/root" {
 		t.Fatal(out)
 	}
 	put(t, root, ".lumiqo/apc.yaml", "version: 1\nrepo: "+rootID+"\nmounts: [../escape]\n")
-	if run([]string{"build", "--no-image", root}) == nil {
+	if run([]string{"build", "--host", "--no-image", root}) == nil {
 		t.Fatal("accepted an escaping mount")
 	}
 }
@@ -623,7 +626,7 @@ func TestLink(t *testing.T) {
 		t.Fatal(links)
 	}
 	target := d + "/data/apc/plugins/" + rootID
-	must(t, run([]string{"install", "--no-image", rootID}))
+	must(t, run([]string{"install", "--host", "--no-image", rootID}))
 	if read(t, target+"/skills/x/SKILL.md") != "local" {
 		t.Fatal("link not used")
 	}
@@ -640,7 +643,7 @@ func TestLink(t *testing.T) {
 	if read(t, work+"/runs") != "ran\nran\n" {
 		t.Fatal("link again must rerun setup")
 	}
-	must(t, run([]string{"build", "--no-image", root}))
+	must(t, run([]string{"build", "--host", "--no-image", root}))
 	if !strings.Contains(read(t, root+"/.lumiqo/apc.lock"), `"ref": "v1.1.0"`) {
 		t.Fatal(read(t, root+"/.lumiqo/apc.lock"))
 	}
@@ -651,7 +654,7 @@ func TestLink(t *testing.T) {
 	if _, e = os.Stat(target + "/skills/x/SKILL.md"); e == nil {
 		t.Fatal("unlinked repository still resolves")
 	}
-	must(t, run([]string{"install", "--no-image", rootID}))
+	must(t, run([]string{"install", "--host", "--no-image", rootID}))
 	if read(t, target+"/skills/x/SKILL.md") != "remote" {
 		t.Fatal("remote not restored")
 	}
@@ -666,7 +669,7 @@ func TestPlainDirectory(t *testing.T) {
 	put(t, src, ".lumiqo/apc.yaml", "version: 1\n")
 	put(t, src, "skills/x/SKILL.md", "plain")
 	put(t, src, ".venv/host", "host")
-	must(t, run([]string{"build", "--no-image", src}))
+	must(t, run([]string{"build", "--host", "--no-image", src}))
 	target := d + "/data/apc/builds/local/workspace/plain"
 	if read(t, target+"/skills/x/SKILL.md") != "plain" {
 		t.Fatal("plain build")

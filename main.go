@@ -17,8 +17,8 @@ import (
 )
 
 const usage = `usage:
-  apc install [flags] domain/owner/repo   install from the remote and build its image
-  apc build [flags] [directory]           build a local repository and its image
+  apc install [flags] domain/owner/repo   build an image from a remote repository
+  apc build [flags] [directory]           build an image from a local repository
   apc setup [flags] [directory]           run setup in place for development
   apc link [directory]                    use a local directory for its identity in later builds and installs
   apc unlink [domain/owner/repo]          remove a link (default: the identity of the current directory)
@@ -448,7 +448,7 @@ func assemble(cmd string, args []string) error {
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	var dest, version string
 	var opt imageOptions
-	var machine, update, noImage, noHost, noLinks, versioned bool
+	var machine, update, noImage, host, noHost, noLinks, versioned bool
 	flags.StringVar(&dest, "dest", "", map[string]string{
 		"install": "plugins directory (default $XDG_DATA_HOME/apc/plugins)",
 		"build":   "builds directory (default $XDG_DATA_HOME/apc/builds)",
@@ -464,9 +464,10 @@ func assemble(cmd string, args []string) error {
 		flags.StringVar(&opt.tag, "tag", "", "image tag")
 		flags.StringVar(&opt.base, "base", "", "base image for a plugin that declares none")
 		flags.StringVar(&opt.user, "user", "", "numeric UID:GID that owns the plugin and runs setup in the image")
-		flags.BoolVar(&versioned, "versioned", false, "install on the host under <identity>@<hash>, never replacing another version")
-		flags.BoolVar(&noImage, "no-image", false, "skip the Docker image")
-		flags.BoolVar(&noHost, "no-host", false, "build only the Docker image")
+		flags.BoolVar(&versioned, "versioned", false, "install with --host under <identity>@<hash>, never replacing another version")
+		flags.BoolVar(&noImage, "no-image", false, "skip the Docker image (requires --host)")
+		flags.BoolVar(&host, "host", false, "also install on the host")
+		flags.BoolVar(&noHost, "no-host", false, "skip host installation (default, accepted for compatibility)")
 	}
 	if e := flags.Parse(args); e != nil {
 		return e
@@ -475,22 +476,25 @@ func assemble(cmd string, args []string) error {
 		return fmt.Errorf("expected one root")
 	}
 	if cmd == "setup" {
-		noImage = true
+		host, noImage = true, true
 	}
-	if noImage && noHost {
-		return fmt.Errorf("--no-image and --no-host leave nothing to do")
+	if host && noHost {
+		return fmt.Errorf("--host and --no-host cannot be combined")
+	}
+	if noImage && !host {
+		return fmt.Errorf("--no-image requires --host (otherwise there is nothing to do)")
 	}
 	if noImage && (opt.base != "" || opt.user != "" || opt.tag != "") {
 		return fmt.Errorf("--base, --user and --tag require an image")
 	}
-	if noHost && versioned {
-		return fmt.Errorf("--versioned requires a host installation")
+	if !host && versioned {
+		return fmt.Errorf("--versioned requires --host")
 	}
 	if e := opt.validate(); e != nil {
 		return e
 	}
 	var e error
-	if dest == "" {
+	if host && dest == "" {
 		if dest, e = defaultDest(cmd); e != nil {
 			return e
 		}
@@ -545,12 +549,15 @@ func assemble(cmd string, args []string) error {
 			lockPath = filepath.Join(src, ".lumiqo/apc.lock")
 		}
 	}
-	target, e := filepath.Abs(filepath.Join(dest, id))
-	if e != nil {
-		return e
-	}
-	if src != "" && (inside(src, target) || inside(target, src)) {
-		return fmt.Errorf("installation overlaps source")
+	var target string
+	if host {
+		target, e = filepath.Abs(filepath.Join(dest, id))
+		if e != nil {
+			return e
+		}
+		if src != "" && (inside(src, target) || inside(target, src)) {
+			return fmt.Errorf("installation overlaps source")
+		}
 	}
 	var old lock
 	if lockPath != "" {
@@ -645,14 +652,14 @@ func assemble(cmd string, args []string) error {
 	if e = compose(payload, order, l); e != nil {
 		return e
 	}
-	sum, e := digest(payload)
-	if e != nil {
-		return e
-	}
-	if versioned {
-		target += "@" + sum[:16]
-	}
-	if !noHost {
+	if host {
+		sum, e := digest(payload)
+		if e != nil {
+			return e
+		}
+		if versioned {
+			target += "@" + sum[:16]
+		}
 		if e = install(payload, target, order, sum, machine, cmd == "setup"); e != nil {
 			return e
 		}
@@ -696,7 +703,7 @@ func assemble(cmd string, args []string) error {
 		if root.Commit != "" {
 			out["commit"] = root.Commit
 		}
-		if !noHost {
+		if host {
 			out["root"] = target
 		}
 		if image != "" {
