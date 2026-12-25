@@ -23,7 +23,9 @@ const usage = `usage:
   apc link [directory]                    use a local directory for its identity in later builds and installs
   apc unlink [domain/owner/repo]          remove a link (default: the identity of the current directory)
   apc list                                show links
-  apc path [--dest directory] [--build] domain/owner/repo`
+  apc path [--dest directory] [--build] domain/owner/repo
+  apc inspect [--version ref] [--no-links] domain/owner/repo
+                                          print identity, commit and image use without running setup`
 
 func main() {
 	if e := run(os.Args[1:]); e != nil && !errors.Is(e, flag.ErrHelp) {
@@ -329,6 +331,8 @@ func run(args []string) error {
 		return list(args[1:])
 	case "path":
 		return path(args[1:])
+	case "inspect":
+		return inspect(args[1:])
 	}
 	return errors.New(usage)
 }
@@ -379,22 +383,88 @@ func path(args []string) error {
 	return e
 }
 
+// inspect resolves a remote root without composing it, so a client can decide
+// how to install a plugin before any of its commands run.
+func inspect(args []string) error {
+	flags := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	var version string
+	var noLinks bool
+	flags.StringVar(&version, "version", "HEAD", "remote root ref")
+	flags.BoolVar(&noLinks, "no-links", false, "ignore links")
+	if e := flags.Parse(args); e != nil {
+		return e
+	}
+	if flags.NArg() != 1 {
+		return fmt.Errorf("expected domain/owner/repo")
+	}
+	id, e := canonical(flags.Arg(0))
+	if e != nil {
+		return e
+	}
+	if !refName.MatchString(version) || strings.Contains(version, "..") {
+		return fmt.Errorf("invalid root version")
+	}
+	links := map[string]string{}
+	if !noLinks {
+		data, e := dataHome()
+		if e != nil {
+			return e
+		}
+		if links, e = readLinks(filepath.Join(data, "links")); e != nil {
+			return e
+		}
+	}
+	cache, e := cacheHome()
+	if e != nil {
+		return e
+	}
+	guard, e := lockCache(cache)
+	if e != nil {
+		return e
+	}
+	defer guard.Close()
+	tmp, e := os.MkdirTemp("", "apc-")
+	if e != nil {
+		return e
+	}
+	defer os.RemoveAll(tmp)
+	r := resolver{cache: filepath.Join(cache, "git"), tmp: tmp, locked: map[string]pin{}, loaded: map[requirement]*node{}, links: links, linked: map[string]*node{}}
+	n, e := r.load(requirement{id, version})
+	if e != nil {
+		return e
+	}
+	docker, e := n.ownsImage(n.dir)
+	if e != nil {
+		return e
+	}
+	out := map[string]any{"identity": id, "docker": docker}
+	if n.Commit != "" {
+		out["commit"] = n.Commit
+	}
+	return json.NewEncoder(os.Stdout).Encode(out)
+}
+
 func assemble(cmd string, args []string) error {
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
-	var dest, version, tag string
-	var machine, update, noImage, noHost bool
+	var dest, version string
+	var opt imageOptions
+	var machine, update, noImage, noHost, noLinks, versioned bool
 	flags.StringVar(&dest, "dest", "", map[string]string{
 		"install": "plugins directory (default $XDG_DATA_HOME/apc/plugins)",
 		"build":   "builds directory (default $XDG_DATA_HOME/apc/builds)",
 		"setup":   "development environments directory (default $XDG_DATA_HOME/apc/dev)",
 	}[cmd])
-	flags.BoolVar(&machine, "json", false, "print identity, root and image as JSON")
+	flags.BoolVar(&machine, "json", false, "print the result as JSON")
 	flags.BoolVar(&update, "update", false, "refresh Git refs")
+	flags.BoolVar(&noLinks, "no-links", false, "ignore links")
 	if cmd == "install" {
 		flags.StringVar(&version, "version", "HEAD", "remote root ref")
 	}
 	if cmd != "setup" {
-		flags.StringVar(&tag, "tag", "", "image tag")
+		flags.StringVar(&opt.tag, "tag", "", "image tag")
+		flags.StringVar(&opt.base, "base", "", "base image for a plugin that declares none")
+		flags.StringVar(&opt.user, "user", "", "numeric UID:GID that owns the plugin and runs setup in the image")
+		flags.BoolVar(&versioned, "versioned", false, "install on the host under <identity>@<hash>, never replacing another version")
 		flags.BoolVar(&noImage, "no-image", false, "skip the Docker image")
 		flags.BoolVar(&noHost, "no-host", false, "build only the Docker image")
 	}
@@ -410,6 +480,15 @@ func assemble(cmd string, args []string) error {
 	if noImage && noHost {
 		return fmt.Errorf("--no-image and --no-host leave nothing to do")
 	}
+	if noImage && (opt.base != "" || opt.user != "" || opt.tag != "") {
+		return fmt.Errorf("--base, --user and --tag require an image")
+	}
+	if noHost && versioned {
+		return fmt.Errorf("--versioned requires a host installation")
+	}
+	if e := opt.validate(); e != nil {
+		return e
+	}
 	var e error
 	if dest == "" {
 		if dest, e = defaultDest(cmd); e != nil {
@@ -420,9 +499,11 @@ func assemble(cmd string, args []string) error {
 	if e != nil {
 		return e
 	}
-	links, e := readLinks(filepath.Join(data, "links"))
-	if e != nil {
-		return e
+	links := map[string]string{}
+	if !noLinks {
+		if links, e = readLinks(filepath.Join(data, "links")); e != nil {
+			return e
+		}
 	}
 	cache, e := cacheHome()
 	if e != nil {
@@ -551,12 +632,25 @@ func assemble(cmd string, args []string) error {
 	case cmd == "install":
 		src = root.dir
 	}
+	if opt.base != "" {
+		// Reject before any setup runs on the host.
+		own, e := root.ownsImage(src)
+		if e != nil {
+			return e
+		}
+		if own {
+			return fmt.Errorf("--base: %s declares its own image", id)
+		}
+	}
 	if e = compose(payload, order, l); e != nil {
 		return e
 	}
 	sum, e := digest(payload)
 	if e != nil {
 		return e
+	}
+	if versioned {
+		target += "@" + sum[:16]
 	}
 	if !noHost {
 		if e = install(payload, target, order, sum, machine, cmd == "setup"); e != nil {
@@ -577,7 +671,7 @@ func assemble(cmd string, args []string) error {
 		if cmd == "build" {
 			prefix = "apc-local/"
 		}
-		if image, e = dockerBuild(tmp, src, img, order, tag, prefix, isum, machine); e != nil {
+		if image, e = dockerBuild(tmp, src, img, order, opt, prefix, isum, machine); e != nil {
 			return e
 		}
 		if !machine {
@@ -590,7 +684,14 @@ func assemble(cmd string, args []string) error {
 		}
 	}
 	if machine {
-		out := map[string]string{"identity": id}
+		out, e := describe(payload)
+		if e != nil {
+			return e
+		}
+		out["identity"] = id
+		if root.Commit != "" {
+			out["commit"] = root.Commit
+		}
 		if !noHost {
 			out["root"] = target
 		}
@@ -600,6 +701,24 @@ func assemble(cmd string, args []string) error {
 		return json.NewEncoder(os.Stdout).Encode(out)
 	}
 	return nil
+}
+
+// describe lists what the plugin exposes, for clients that cannot read an
+// installation inside an image.
+func describe(payload string) (map[string]any, error) {
+	mcp, e := document(filepath.Join(payload, "mcp.json"))
+	if e != nil {
+		return nil, e
+	}
+	skills := []string{}
+	entries, e := os.ReadDir(filepath.Join(payload, "skills"))
+	if e != nil && !os.IsNotExist(e) {
+		return nil, e
+	}
+	for _, entry := range entries {
+		skills = append(skills, entry.Name())
+	}
+	return map[string]any{"skills": skills, "mcpServers": mcp["mcpServers"]}, nil
 }
 
 // materialize copies the payload for an image. Images cannot follow links to

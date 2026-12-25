@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -20,34 +21,103 @@ var installer []byte
 
 const imagePath = "/opt/plugin"
 
-func dockerBuild(tmp, src, payload string, order []*node, tag, prefix, sum string, machine bool) (string, error) {
-	root := order[0]
-	if tag == "" {
-		// The tag names the payload, so an existing image is reused.
-		tag = prefix + strings.ToLower(root.Repo) + ":" + sum[:16]
-		if exec.Command("docker", "image", "inspect", tag).Run() == nil {
-			fmt.Fprintln(os.Stderr, "unchanged", tag)
-			return tag, nil
-		}
+// setupHome is HOME during setup with --user. The runtime may replace the home
+// directory, so tools that setup installs there must stay with the plugin.
+const setupHome = imagePath + "/.home"
+
+type imageOptions struct{ tag, base, user string }
+
+var (
+	imageRef  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$`)
+	imageUser = regexp.MustCompile(`^[0-9]+:[0-9]+$`)
+)
+
+func (o imageOptions) validate() error {
+	if o.base != "" && !imageRef.MatchString(o.base) {
+		return fmt.Errorf("invalid --base")
 	}
+	if o.user != "" && !imageUser.MatchString(o.user) {
+		return fmt.Errorf("--user must be a numeric UID:GID")
+	}
+	return nil
+}
+
+// ownsImage reports whether the plugin declares the image it needs. dir is the
+// source directory of the root.
+func (n *node) ownsImage(dir string) (bool, error) {
+	if n.Docker.Base != "" {
+		return true, nil
+	}
+	_, e := os.Stat(filepath.Join(dir, "Dockerfile"))
+	if os.IsNotExist(e) {
+		return false, nil
+	}
+	return e == nil, e
+}
+
+// imageID resolves a base image, pulling it when it is not available locally.
+func imageID(ref string) (string, error) {
+	inspect := func() (string, error) {
+		out, e := exec.Command("docker", "image", "inspect", "--format", "{{.Id}}", ref).Output()
+		return strings.TrimSpace(string(out)), e
+	}
+	if id, e := inspect(); e == nil {
+		return id, nil
+	}
+	pull := exec.Command("docker", "pull", "--quiet", ref)
+	pull.Stdout, pull.Stderr = os.Stderr, os.Stderr
+	if e := pull.Run(); e != nil {
+		return "", fmt.Errorf("base image %s: %w", ref, e)
+	}
+	id, e := inspect()
+	if e != nil {
+		return "", fmt.Errorf("base image %s: %w", ref, e)
+	}
+	return id, nil
+}
+
+func dockerBuild(tmp, src, payload string, order []*node, opt imageOptions, prefix, sum string, machine bool) (string, error) {
+	root := order[0]
+	tag := opt.tag
 	base := root.Docker.Base
+	if base == "" {
+		base = opt.base
+	}
 	original := filepath.Join(src, "Dockerfile")
 	b, e := os.ReadFile(original)
-	file := filepath.Join(tmp, "Dockerfile")
 	switch {
 	case os.IsNotExist(e):
 		if base == "" {
 			base = "ubuntu:24.04"
 		}
-		if !regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$`).MatchString(base) {
+		if !imageRef.MatchString(base) {
 			return "", fmt.Errorf("invalid docker.base")
 		}
-		b = []byte("FROM " + base)
 	case e != nil:
 		return "", e
 	case base != "":
 		return "", fmt.Errorf("ambiguous Dockerfile and docker.base")
-	default:
+	}
+	if tag == "" {
+		// The tag names every input Composer knows, so an existing image is
+		// reused. Base images of a Dockerfile are not tracked.
+		id := ""
+		if base != "" {
+			if id, e = imageID(base); e != nil {
+				return "", e
+			}
+		}
+		inputs := sha256.Sum256(fmt.Appendf(nil, "apc-image-v2\x00%s\x00%s\x00%s", sum, id, opt.user))
+		tag = fmt.Sprintf("%s%s:%x", prefix, strings.ToLower(root.Repo), inputs[:8])
+		if exec.Command("docker", "image", "inspect", tag).Run() == nil {
+			fmt.Fprintln(os.Stderr, "unchanged", tag)
+			return tag, nil
+		}
+	}
+	file := filepath.Join(tmp, "Dockerfile")
+	if base != "" {
+		b = []byte("FROM " + base)
+	} else {
 		ignore, e := os.ReadFile(original + ".dockerignore")
 		if e == nil {
 			if e = os.WriteFile(file+".dockerignore", ignore, 0644); e != nil {
@@ -102,9 +172,11 @@ func dockerBuild(tmp, src, payload string, order []*node, tag, prefix, sum strin
 		cmd.Stderr = os.Stderr
 		return cmd.Run()
 	}
-	user, e := finalUser(build, b, "apc-probe:"+rand.Text())
-	if e != nil {
-		return "", fmt.Errorf("resolve final Docker user: %w", e)
+	user := opt.user
+	if user == "" {
+		if user, e = finalUser(build, b, "apc-probe:"+rand.Text()); e != nil {
+			return "", fmt.Errorf("resolve final Docker user: %w", e)
+		}
 	}
 	body.WriteString("COPY --from=apc_installer --chmod=0755 /install-harness /opt/apc/bin/install-harness\n")
 	if len(harnesses) > 0 {
@@ -125,6 +197,8 @@ for name do command -v "$name" >/dev/null; done`, "install-harness"}, harnesses.
 		if user != "" {
 			fmt.Fprintf(&body, "USER %s\n", user)
 		}
+	} else if opt.user != "" {
+		fmt.Fprintf(&body, "USER %s\n", user)
 	}
 	owner := ""
 	if user != "" {
@@ -135,6 +209,9 @@ for name do command -v "$name" >/dev/null; done`, "install-harness"}, harnesses.
 		prefix := "cd " + imagePath + "\nexport APC_PLUGIN_ROOT=" + imagePath + "\n"
 		if n != nil {
 			prefix = "cd " + imagePath + "/repos/" + n.Repo + "\nexport APC_PLUGIN_ROOT=" + imagePath + " PATH=" + imagePath + "/bin:$PATH\n"
+			if opt.user != "" {
+				prefix += "export HOME=" + setupHome + "\nmkdir -p \"$HOME\"\n"
+			}
 		}
 		argv, err := json.Marshal([]string{"/bin/sh", "-ec", prefix + line})
 		if err != nil {
@@ -145,6 +222,7 @@ for name do command -v "$name" >/dev/null; done`, "install-harness"}, harnesses.
 	}); e != nil {
 		return "", e
 	}
+	fmt.Fprintf(&body, "ENV PATH=%s/bin:$PATH\n", imagePath)
 	fmt.Fprintf(&body, "LABEL org.lumiqot.agent-plugin.root=%s\n", imagePath)
 	if e = build([]byte(body.String()), tag); e != nil {
 		return "", e

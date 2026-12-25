@@ -17,6 +17,7 @@ Build with Go 1.26 or later. Composer uses Git, GNU cp and /bin/sh. Setup also u
 | `apc unlink [domain/owner/repo]` | | removes a link (default: the identity of the current directory) |
 | `apc list` | | prints `identity -> directory` for each link, marking missing directories |
 | `apc path [--dest dir] [--build] domain/owner/repo` | | prints an installation or (`--build`) build root |
+| `apc inspect [--version ref] [--no-links] domain/owner/repo` | the remote repository | prints JSON with `identity`, `commit` and `docker` without running setup |
 
 ```sh
 go build -o /tmp/apc .
@@ -27,12 +28,23 @@ cd ~/src/myplugin && /tmp/apc build
 /tmp/apc unlink github.com/lumiqo/tools
 ```
 
-`install` and `build` install on the host and build the image by default. Pass `--no-image` to skip the image, `--no-host` to skip the host installation (for setup that only works inside the image, such as commands from `docker.harnesses`), or `--tag` to name the image. Without `--tag`, an existing image with the payload's tag is reused. Diagnostics on stderr list selected repos (`LINK <directory>` for links) and the winner for each exposed name.
+`install` and `build` install on the host and build the image by default. Pass `--no-image` to skip the image, `--no-host` to skip the host installation (for setup that only works inside the image, such as commands from `docker.harnesses`), or `--tag` to name the image. Without `--tag`, an existing image with the same inputs is reused. Diagnostics on stderr list selected repos (`LINK <directory>` for links) and the winner for each exposed name.
 
 * **Identity.** Remote roots and dependencies use `domain/owner/repo`. HTTPS and `git@domain:owner/repo.git` spellings normalize to the same identity. Domains and GitHub paths are lowercased. A local directory takes its identity from `repo` in `.lumiqo/apc.yaml`, falling back to `local/workspace/<directory>`; Git remotes are not consulted. A fetched repository's own `repo` field is ignored (a mismatch is reported).
 * **Sources.** Fetches use HTTPS with Git's configured authentication and URL rewrites. A local directory inside a Git work tree contributes tracked files with working edits and non-ignored untracked files; any other directory contributes every file except `.git`. Submodules are unsupported. `.venv`, `node_modules` and `__pycache__` are never copied.
 * **Locks.** `--update` refreshes refs across the graph. Otherwise a matching root manifest reuses locked commits. `build` writes `.lumiqo/apc.lock` in the directory after success; commit it to share pins. A remote root uses its published lock on first resolution and keeps subsequent locks under `$XDG_CACHE_HOME/apc/locks`. Git objects are cached under `$XDG_CACHE_HOME/apc/git` (default cache home `~/.cache`). `setup` writes no lock.
 * **Destinations.** `--dest` replaces the default directory of each command (data home defaults to `~/.local/share`). Unchanged payloads skip setup based on a stored digest; this assumes managed installs remain intact. To rebuild after changing external tools, move the old installation out of the way. Failed setup restores the prior installation, though external side effects remain. `setup` always reruns.
+
+### Options for clients
+
+A program that runs plugins on behalf of someone else can use these flags with `install` and `build`:
+
+* `--no-links` ignores `apc link`, so unpublished work never replaces a published repository. `inspect` and `setup` accept it too.
+* `--versioned` installs on the host under `<identity>@<hash>` instead of `<identity>`. Different contents never replace each other, so running processes keep their files. `apc path` does not look these up; read `root` from `--json`. Composer does not remove old versions.
+* `--base IMAGE` builds a plugin that declares no image on top of `IMAGE`. It fails before setup for a plugin with its own image.
+* `--user UID:GID` makes a numeric user own `/opt/plugin`, run setup and become the image user. Use it when the container later runs as that user. HOME during setup is `/opt/plugin/.home`, because the runtime may replace the home directory.
+
+`apc inspect` reports `docker: true` when the root has `docker.base` or a Dockerfile. Pass its `commit` as `--version` to install exactly what was inspected.
 
 ## Links
 
@@ -50,11 +62,11 @@ Use the returned root as the base directory for plugin files. For example, a con
 
 ```sh
 apc install --json --dest ./plugins github.com/lumiqo/myplugin
-# {"identity":"github.com/lumiqo/myplugin","image":"apc/github.com/lumiqo/myplugin:0123456789abcdef","root":"/work/plugins/github.com/lumiqo/myplugin"}
+# {"commit":"…","identity":"github.com/lumiqo/myplugin","image":"apc/github.com/lumiqo/myplugin:0123456789abcdef","mcpServers":{},"root":"/work/plugins/github.com/lumiqo/myplugin","skills":["review"]}
 root=$(apc path --dest ./plugins github.com/lumiqo/myplugin) || exit 1
 ```
 
-On success, `--json` writes one JSON object to stdout, including when the installation is unchanged. `identity` (canonical repository ID) and `root` (absolute host path) are strings; `root` is omitted with `--no-host`, and `image` is present when an image was built or reused. Setup output, Docker output and diagnostics go to stderr. The example assumes the working directory is `/work`.
+On success, `--json` writes one JSON object to stdout, including when the installation is unchanged. `identity` (canonical repository ID) and `root` (absolute host path) are strings; `root` is omitted with `--no-host`, and `image` is present when an image was built or reused. `commit` is the root commit (omitted for local and linked roots), `skills` lists the exposed skill names, and `mcpServers` is the map from the composed mcp.json. Setup output, Docker output and diagnostics go to stderr. The example assumes the working directory is `/work`.
 
 Lookup with `apc path` applies the same normalization and destination defaults; add `--build` for `apc build` results and use the same `--dest` if supplied. It checks the installation marker without fetching, accessing the Git cache or running setup. Success prints only the absolute root followed by a newline. A missing or unmanaged installation returns a nonzero status with empty stdout.
 
@@ -140,13 +152,13 @@ Server names are first-wins. Within a repo, mcp.json precedes .lumiqo/mcp.json. 
 
 ## Docker
 
-Select an image with `docker.base` or provide a root Dockerfile. Supplying both is an error. With neither, the image starts from `ubuntu:24.04`. Composer ignores dependency Dockerfiles and dependency Docker settings.
+Declare an image only when the plugin **needs that environment**: set `docker.base` or provide a root Dockerfile. Supplying both is an error. A plugin without either is portable: it can be installed on a host or on top of any image selected with `--base` (default `ubuntu:24.04`) that provides the tools its setup needs. Composer ignores dependency Dockerfiles and dependency Docker settings.
 
 ### Harness installation
 
 Set `docker.harnesses` to a list of names from `pi`, `claude` and `codex`. An empty or omitted list skips installation. The top-level `harnesses` field describes compatibility independently. Host installations never install harnesses.
 
-Before copying the plugin or running setup, Composer invokes one command as root with each requested name as a separate argument, for example `install-harness pi claude codex`. It provides a temporary HOME and appends `/opt/apc/bin` to PATH for that command only. The image needs `/bin/sh`, `mktemp` and `rm` for this step. Setup and runtime retain the original user, HOME and PATH.
+Before copying the plugin or running setup, Composer invokes one command as root with each requested name as a separate argument, for example `install-harness pi claude codex`. It provides a temporary HOME and appends `/opt/apc/bin` to PATH for that command only. The image needs `/bin/sh`, `mktemp` and `rm` for this step. Setup and runtime retain the original user and HOME unless `--user` is given.
 
 Composer includes an executable Bash fallback at `/opt/apc/bin/install-harness`. On modern Ubuntu/Debian images (amd64 or arm64), it skips commands already on PATH, installs a private Node.js 24 under `/opt/apc/node` and exposes missing CLIs through `/usr/local/bin`. Include that directory in the image PATH. Installation needs network access for apt, Node.js and npm. CLI versions follow the npm registry when the layer is rebuilt.
 
@@ -156,11 +168,13 @@ To override the fallback, put an executable named `install-harness` on the base 
 
 Composer extends the final stage in a temporary Dockerfile, keeping the root as the original build context and copying Dockerfile.dockerignore alongside the temporary file when present. Normal context rules still apply to your own COPY instructions. In particular, exclude host environments from your own COPY commands. A separate named context `apc_payload` supplies the plugin including hidden metadata. Reserve the context names `apc_payload` and `apc_installer` and paths `/opt/plugin` and `/opt/apc` for Composer.
 
-Setup runs as the final image user and leaves WORKDIR intact. Composer first builds and loads the original final stage under a temporary local tag, inspects its USER, then removes the tag. It uses that user for `COPY --chown` in the extended build. This handles users inherited through named stages and external images, including `docker.base`. Both passes use the same Buildx platform selection. Any temporary user change for installation is reversed before setup.
+The composed commands are on PATH at runtime: Composer prepends `/opt/plugin/bin` to the image PATH.
+
+Setup runs as the final image user, or as `--user`, and leaves WORKDIR intact. Without `--user`, Composer first builds and loads the original final stage under a temporary local tag, inspects its USER, then removes the tag. It uses that user for `COPY --chown` in the extended build. This handles users inherited through named stages and external images, including `docker.base`. Both passes use the same Buildx platform selection. Any temporary user change for installation is reversed before setup.
 
 Build one platform at a time. The extra build and load can take time and disk space. Uncached Dockerfile commands may run twice. Keep inputs stable between passes and pin mutable bases by digest for reproducibility. Composer accepts numeric IDs or names containing ASCII letters, digits, underscores, dots and hyphens, with an optional `:group`. Named users and groups must resolve in the final stage. An unset USER uses Docker's default root ownership. Setup requires /bin/sh, ln and rm in the final stage.
 
-Buildx uses its normal cache and loads the result locally as `apc/<lowercase-identity>:<16-digit-payload-hash>` (`apc-local/...` for `apc build`) unless overridden with `--tag`. The tag identifies plugin inputs, not mutable base layers; an existing image with that tag is reused, so rebuild a changed base with an explicit `--tag` or remove the image. Temporary contexts are removed on return. The image requires no Composer binary.
+Buildx uses its normal cache and loads the result locally as `apc/<lowercase-identity>:<16-digit-hash>` (`apc-local/...` for `apc build`) unless overridden with `--tag`. The hash covers the payload, `--user` and the local image ID of `docker.base` or `--base`, which is pulled first when missing. Updating the local base therefore produces a new image. Bases named in a Dockerfile are not tracked; rebuild those with an explicit `--tag` or remove the image. Temporary contexts are removed on return. The image requires no Composer binary.
 
 ## Tests
 
