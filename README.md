@@ -62,11 +62,11 @@ Use the returned root as the base directory for plugin files. For example, a con
 
 ```sh
 apc install --json --dest ./plugins github.com/lumiqo/myplugin
-# {"commit":"…","identity":"github.com/lumiqo/myplugin","image":"apc/github.com/lumiqo/myplugin:0123456789abcdef","mcpServers":{},"root":"/work/plugins/github.com/lumiqo/myplugin","skills":["review"]}
+# {"commit":"…","identity":"github.com/lumiqo/myplugin","image":"apc/github.com/lumiqo/myplugin:0123456789abcdef","mcpServers":{},"mounts":[],"root":"/work/plugins/github.com/lumiqo/myplugin","skills":["review"]}
 root=$(apc path --dest ./plugins github.com/lumiqo/myplugin) || exit 1
 ```
 
-On success, `--json` writes one JSON object to stdout, including when the installation is unchanged. `identity` (canonical repository ID) and `root` (absolute host path) are strings; `root` is omitted with `--no-host`, and `image` is present when an image was built or reused. `commit` is the root commit (omitted for local and linked roots), `skills` lists the exposed skill names, and `mcpServers` is the map from the composed mcp.json. Setup output, Docker output and diagnostics go to stderr. The example assumes the working directory is `/work`.
+On success, `--json` writes one JSON object to stdout, including when the installation is unchanged. `identity` (canonical repository ID) and `root` (absolute host path) are strings; `root` is omitted with `--no-host`, and `image` is present when an image was built or reused. `commit` is the root commit (omitted for local and linked roots), `skills` lists the exposed skill names, `mcpServers` is the map from the composed mcp.json, and `mounts` lists the home-relative directories of every repository, sorted and without duplicates. Setup output, Docker output and diagnostics go to stderr. The example assumes the working directory is `/work`.
 
 Lookup with `apc path` applies the same normalization and destination defaults; add `--build` for `apc build` results and use the same `--dest` if supplied. It checks the installation marker without fetching, accessing the Git cache or running setup. Success prints only the absolute root followed by a newline. A missing or unmanaged installation returns a nonzero status with empty stdout.
 
@@ -75,6 +75,8 @@ For images, read the **container** path from the final image label. Composer set
 ```sh
 docker image inspect --format '{{index .Config.Labels "org.lumiqot.agent-plugin.root"}}' myplugin:dev
 ```
+
+The label `org.lumiqot.agent-plugin.metadata` holds the JSON object that `--json` prints, without `root` and `image`: `identity`, `commit` when known, `skills`, `mcpServers` and `mounts`. A client can use the image without Composer.
 
 ## Optional extension manifest
 
@@ -96,6 +98,8 @@ docker:
 setup:
   - python -m venv .venv
   - .venv/bin/pip install -r requirements.txt
+mounts:
+  - .local/share/myplugin
 ```
 
 * `repo` is the identity of a local checkout for `build`, `setup` and `link`. `tag` is the ref a lock records while the checkout is linked.
@@ -104,6 +108,7 @@ setup:
 * The JSON lock records schema version, a digest of parsed root inputs and ordered repo/ref/commit pins. A local root uses WORKTREE without a commit because local changes are included; a linked repository uses its tag without a commit. Its snapshot content participates in the installation digest. A dependency's own lock does not override the root graph.
 * Precedence follows a stable topological order. Parents precede all their dependencies. Among ready repos, breadth-first discovery in declaration order wins. For root → A, B and both A and B → C, the order is root, A, B, C. A wins over B and both win over C. C appears once. Ancestor constraints take priority when a sibling is itself shared.
 * Setup runs in reverse precedence order, each command in a fresh `/bin/sh -ec` in that source root. During setup, Composer prepends the composed bin directory to PATH with commands from repositories that have already finished initialization. Use ./bin/name for commands from the current repository. Provide tools such as uv, npm or Go in the target environment. Use relative paths. Generated environments may depend on the installation path or platform. Recreate them for a different target. Composer excludes `.venv`, `node_modules` and `__pycache__` from the payload.
+* `mounts` lists directories relative to the home directory that the plugin needs at runtime, for example to keep data across runs. Each is a clean relative path without `.`, `..`, `~` or the characters `=` and `,`. Composer collects the mounts of every repository in the graph and reports them; the client decides whether and how to provide them.
 * Only root `harnesses` applies. Omission means unrestricted. Consumers can read it in the installed extension manifest. Composer supplies no harness adapters.
 
 ## Mounting and compatibility
@@ -144,9 +149,7 @@ For example, a source mcp.json can contain
 
 For `github.com/example/tools`, the standard command becomes `./repos/github.com/example/tools/bin/review` and cwd becomes `./repos/github.com/example/tools/app`. Standard ./ commands resolve from the plugin root independently of cwd. Bare executable names use the client's search path. Omitted cwd becomes the contributing repo. Composer scopes `${PLUGIN_ROOT}` in args, env and cwd to that repo. Relative arguments stay unchanged. Standard commands cannot expand placeholders. SSE and streamable HTTP entries pass through unchanged.
 
-For stdio servers, Composer rewrites every `${PLUGIN_DATA}` in arguments, environment values and data-rooted cwd to `${PLUGIN_DATA}/repos/<domain>/<owner>/<repo>`. For example, `${PLUGIN_DATA}/cache` becomes `${PLUGIN_DATA}/repos/github.com/example/tools/cache`. Servers from the same repository share this directory, including across version and dependency order changes. The root follows the same rule. Changing the normalized repository identity changes the directory. Composer does not migrate files from earlier shared locations.
-
-The client supplies one persistent data root for the composed plugin and expands the placeholders at launch. Ensure the scoped directories exist before using them as cwd. Servers should create any other directories they need and use the rewritten arguments or environment values for storage. For example, set `"env": {"STATE_DIR": "${PLUGIN_DATA}"}` and read `STATE_DIR`. The schema forbids overriding `PLUGIN_DATA` itself, so processes reading it directly still see the shared root. This convention prevents accidental name collisions but provides no access control. Paths containing `..` in arguments or environment values can still reach other directories.
+Composer leaves `${PLUGIN_DATA}` and other placeholders such as `${HOME}` unchanged; the client expands them at launch or rejects servers that use them. For persistent data, declare `mounts` and refer to them below the home directory, for example `"args": ["--db", "${HOME}/.local/share/myplugin/db"]`, if the client expands `${HOME}`.
 
 Server names are first-wins. Within a repo, mcp.json precedes .lumiqo/mcp.json. The latter also accepts a legacy schema-less mcpServers map with optional type (stdio for command, otherwise streamable-http), plain relative cwd and slash-containing relative commands resolved from that cwd. Legacy `${PLUGIN_ROOT}/...` commands explicitly select the repo root. A data-relative executable cannot be represented as a standard plugin-relative command.
 

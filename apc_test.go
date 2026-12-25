@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -170,6 +171,13 @@ func TestDocker(t *testing.T) {
 			if string(label) != "/opt/plugin\n" {
 				t.Fatalf("unexpected plugin root %q", label)
 			}
+			raw, e := exec.Command("docker", "image", "inspect", "--format", `{{index .Config.Labels "`+metadataLabel+`"}}`, tag).Output()
+			must(t, e)
+			var meta map[string]any
+			must(t, json.Unmarshal(raw, &meta))
+			if meta["identity"] != rootID || meta["skills"].([]any)[0] != "x" || meta["mounts"] == nil {
+				t.Fatalf("unexpected metadata %s", raw)
+			}
 			files, e := os.ReadDir(tmp)
 			must(t, e)
 			if len(files) > 0 {
@@ -274,7 +282,7 @@ func TestRebase(t *testing.T) {
 	}
 	s = object{"command": "tool", "cwd": pluginData + "/logs"}
 	must(t, rebase(rootID, s, false))
-	if s["cwd"] != pluginData+"/repos/"+rootID+"/logs" {
+	if s["cwd"] != pluginData+"/logs" {
 		t.Fatal(s)
 	}
 }
@@ -381,31 +389,27 @@ setup:
 	}
 }
 
+// Composer leaves ${PLUGIN_DATA} to the client.
 func TestPluginData(t *testing.T) {
 	servers := object{}
-	for _, id := range []string{rootID, "example.org/other/root"} {
-		n := &node{dir: t.TempDir()}
-		n.Repo = id
-		put(t, n.dir, "mcp.json", fmt.Sprintf(`{"mcpServers":{%q:{
-			"type":"stdio","command":"./run","cwd":"${PLUGIN_DATA}/work",
-			"args":["${PLUGIN_DATA}","--cache=${PLUGIN_DATA}/cache"],
-			"env":{"PATHS":"${PLUGIN_ROOT}:${PLUGIN_DATA}:${PLUGIN_DATA}/tmp"}
-		}}}`, id))
-		put(t, n.dir, ".lumiqo/mcp.json", fmt.Sprintf(`{"mcpServers":{%q:{
-			"command":"node","cwd":"${PLUGIN_DATA}"
-		}}}`, id+"-legacy"))
-		for _, file := range []string{"mcp.json", ".lumiqo/mcp.json"} {
-			must(t, mergeMCP(n, file, servers))
-		}
-		data := pluginData + "/repos/" + id
-		s := servers[id].(object)
-		args := s["args"].([]any)
-		if args[0] != data || args[1] != "--cache="+data+"/cache" ||
-			s["env"].(object)["PATHS"] != pluginRoot+"/repos/"+id+":"+data+":"+data+"/tmp" ||
-			s["cwd"] != data+"/work" || servers[id+"-legacy"].(object)["cwd"] != data ||
-			s["command"] != "./repos/"+id+"/run" {
-			t.Fatal(servers)
-		}
+	n := &node{dir: t.TempDir()}
+	n.Repo = rootID
+	put(t, n.dir, "mcp.json", `{"mcpServers":{"s":{
+		"type":"stdio","command":"./run","cwd":"${PLUGIN_DATA}/work",
+		"args":["${PLUGIN_DATA}","--home=${HOME}/.cache/x"],
+		"env":{"PATHS":"${PLUGIN_ROOT}:${PLUGIN_DATA}"}
+	}}}`)
+	put(t, n.dir, ".lumiqo/mcp.json", `{"mcpServers":{"legacy":{"command":"node","cwd":"${PLUGIN_DATA}"}}}`)
+	for _, file := range []string{"mcp.json", ".lumiqo/mcp.json"} {
+		must(t, mergeMCP(n, file, servers))
+	}
+	s := servers["s"].(object)
+	args := s["args"].([]any)
+	if args[0] != pluginData || args[1] != "--home=${HOME}/.cache/x" ||
+		s["env"].(object)["PATHS"] != pluginRoot+"/repos/"+rootID+":"+pluginData ||
+		s["cwd"] != pluginData+"/work" || servers["legacy"].(object)["cwd"] != pluginData ||
+		s["command"] != "./repos/"+rootID+"/run" {
+		t.Fatal(servers)
 	}
 	must(t, emit(t.TempDir(), "mcp", object{"mcpServers": servers}))
 	for _, s := range []object{
@@ -416,6 +420,37 @@ func TestPluginData(t *testing.T) {
 		if rebase(rootID, s, true) == nil {
 			t.Fatalf("accepted unsupported legacy server %v", s)
 		}
+	}
+}
+
+func TestMounts(t *testing.T) {
+	for _, m := range []string{".cache/x", ".local/share/tool", "data"} {
+		if !validMount(m) {
+			t.Errorf("rejected %q", m)
+		}
+	}
+	for _, m := range []string{"", ".", "..", "../x", "/abs", "~/x", "a/../b", "a/", "./a", "a=b", "a,b", "a\nb"} {
+		if validMount(m) {
+			t.Errorf("accepted %q", m)
+		}
+	}
+	a, b := &node{}, &node{}
+	a.Mounts, b.Mounts = []string{"b", "a"}, []string{"a", "c"}
+	if got := mounts([]*node{a, b}); !slices.Equal(got, []string{"a", "b", "c"}) {
+		t.Fatal(got)
+	}
+	d := fixture(t)
+	dep := repo(t, d, "c", "mounts: [.cache/dep]\n")
+	commit(t, dep)
+	root := repo(t, d, "root", "dependencies: [{repo: example.org/org/c}]\nmounts: [.local/share/root]\n")
+	commit(t, root)
+	out := output(t, "build", "--json", "--no-image", root)
+	if got := out["mounts"].([]any); len(got) != 2 || got[0] != ".cache/dep" || got[1] != ".local/share/root" {
+		t.Fatal(out)
+	}
+	put(t, root, ".lumiqo/apc.yaml", "version: 1\nrepo: "+rootID+"\nmounts: [../escape]\n")
+	if run([]string{"build", "--no-image", root}) == nil {
+		t.Fatal("accepted an escaping mount")
 	}
 }
 

@@ -671,7 +671,11 @@ func assemble(cmd string, args []string) error {
 		if cmd == "build" {
 			prefix = "apc-local/"
 		}
-		if image, e = dockerBuild(tmp, src, img, order, opt, prefix, isum, machine); e != nil {
+		meta, e := metadata(payload, order, id, root.Commit)
+		if e != nil {
+			return e
+		}
+		if image, e = dockerBuild(tmp, src, img, order, opt, prefix, isum, meta, machine); e != nil {
 			return e
 		}
 		if !machine {
@@ -684,7 +688,7 @@ func assemble(cmd string, args []string) error {
 		}
 	}
 	if machine {
-		out, e := describe(payload)
+		out, e := describe(payload, order)
 		if e != nil {
 			return e
 		}
@@ -705,7 +709,7 @@ func assemble(cmd string, args []string) error {
 
 // describe lists what the plugin exposes, for clients that cannot read an
 // installation inside an image.
-func describe(payload string) (map[string]any, error) {
+func describe(payload string, order []*node) (map[string]any, error) {
 	mcp, e := document(filepath.Join(payload, "mcp.json"))
 	if e != nil {
 		return nil, e
@@ -718,7 +722,24 @@ func describe(payload string) (map[string]any, error) {
 	for _, entry := range entries {
 		skills = append(skills, entry.Name())
 	}
-	return map[string]any{"skills": skills, "mcpServers": mcp["mcpServers"]}, nil
+	return map[string]any{"skills": skills, "mcpServers": mcp["mcpServers"], "mounts": mounts(order)}, nil
+}
+
+// metadataLabel holds the description of an image, so that clients can use
+// the image without Composer.
+const metadataLabel = "org.lumiqot.agent-plugin.metadata"
+
+func metadata(payload string, order []*node, id, commit string) (string, error) {
+	out, e := describe(payload, order)
+	if e != nil {
+		return "", e
+	}
+	out["identity"] = id
+	if commit != "" {
+		out["commit"] = commit
+	}
+	b, e := json.Marshal(out)
+	return string(b), e
 }
 
 // materialize copies the payload for an image. Images cannot follow links to

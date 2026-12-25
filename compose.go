@@ -207,14 +207,13 @@ func mergeMCP(n *node, file string, out object) error {
 }
 
 const pluginRoot = "${PLUGIN_ROOT}"
+
+// pluginData is left to the client: Composer does not scope it.
 const pluginData = "${PLUGIN_DATA}"
 
 func rebase(repo string, s object, legacy bool) error {
 	base := "repos/" + repo
-	expand := strings.NewReplacer(
-		pluginRoot, pluginRoot+"/"+base,
-		pluginData, pluginData+"/"+base,
-	).Replace
+	expand := strings.NewReplacer(pluginRoot, pluginRoot+"/"+base).Replace
 	cwd, ok := s["cwd"].(string)
 	if _, present := s["cwd"]; present && !ok {
 		return fmt.Errorf("invalid cwd")

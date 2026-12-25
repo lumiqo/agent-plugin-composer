@@ -76,7 +76,7 @@ func imageID(ref string) (string, error) {
 	return id, nil
 }
 
-func dockerBuild(tmp, src, payload string, order []*node, opt imageOptions, prefix, sum string, machine bool) (string, error) {
+func dockerBuild(tmp, src, payload string, order []*node, opt imageOptions, prefix, sum, meta string, machine bool) (string, error) {
 	root := order[0]
 	tag := opt.tag
 	base := root.Docker.Base
@@ -107,7 +107,7 @@ func dockerBuild(tmp, src, payload string, order []*node, opt imageOptions, pref
 				return "", e
 			}
 		}
-		inputs := sha256.Sum256(fmt.Appendf(nil, "apc-image-v2\x00%s\x00%s\x00%s", sum, id, opt.user))
+		inputs := sha256.Sum256(fmt.Appendf(nil, "apc-image-v3\x00%s\x00%s\x00%s\x00%s", sum, id, opt.user, meta))
 		tag = fmt.Sprintf("%s%s:%x", prefix, strings.ToLower(root.Repo), inputs[:8])
 		if exec.Command("docker", "image", "inspect", tag).Run() == nil {
 			fmt.Fprintln(os.Stderr, "unchanged", tag)
@@ -160,11 +160,16 @@ func dockerBuild(tmp, src, payload string, order []*node, opt imageOptions, pref
 	}
 
 	// Build both passes with the same builder, contexts and platform selection.
-	build := func(data []byte, name string) error {
+	build := func(data []byte, name string, labels ...string) error {
 		if err := os.WriteFile(file, data, 0644); err != nil {
 			return err
 		}
-		cmd := exec.Command("docker", "buildx", "build", "--load", "--build-context", "apc_payload="+payload, "--build-context", "apc_installer="+dir, "-f", file, "-t", name, src)
+		args := []string{"buildx", "build", "--load", "--build-context", "apc_payload=" + payload, "--build-context", "apc_installer=" + dir, "-f", file, "-t", name}
+		for _, label := range labels {
+			// A command-line label needs no Dockerfile quoting.
+			args = append(args, "--label", label)
+		}
+		cmd := exec.Command("docker", append(args, src)...)
 		cmd.Stdout = os.Stdout
 		if machine {
 			cmd.Stdout = os.Stderr
@@ -174,7 +179,7 @@ func dockerBuild(tmp, src, payload string, order []*node, opt imageOptions, pref
 	}
 	user := opt.user
 	if user == "" {
-		if user, e = finalUser(build, b, "apc-probe:"+rand.Text()); e != nil {
+		if user, e = finalUser(func(data []byte, name string) error { return build(data, name) }, b, "apc-probe:"+rand.Text()); e != nil {
 			return "", fmt.Errorf("resolve final Docker user: %w", e)
 		}
 	}
@@ -224,7 +229,7 @@ for name do command -v "$name" >/dev/null; done`, "install-harness"}, harnesses.
 	}
 	fmt.Fprintf(&body, "ENV PATH=%s/bin:$PATH\n", imagePath)
 	fmt.Fprintf(&body, "LABEL org.lumiqot.agent-plugin.root=%s\n", imagePath)
-	if e = build([]byte(body.String()), tag); e != nil {
+	if e = build([]byte(body.String()), tag, metadataLabel+"="+meta); e != nil {
 		return "", e
 	}
 	return tag, nil

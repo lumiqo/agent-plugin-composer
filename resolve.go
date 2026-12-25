@@ -33,6 +33,9 @@ type manifest struct {
 	}
 	Harnesses []string
 	Setup     []string
+	// Mounts are directories relative to the home directory that the plugin
+	// needs at runtime, for example to keep data across runs.
+	Mounts []string `json:",omitempty"`
 }
 type pin struct {
 	Repo   string `json:"repo"`
@@ -97,6 +100,11 @@ func (n *node) read() error {
 	if n.Tag != "" && (!refName.MatchString(n.Tag) || strings.Contains(n.Tag, "..")) {
 		return fmt.Errorf("%s: invalid tag %q", n.Repo, n.Tag)
 	}
+	for _, m := range n.Mounts {
+		if !validMount(m) {
+			return fmt.Errorf("%s: invalid mount %q: use a clean path relative to the home directory", n.Repo, m)
+		}
+	}
 	for i := range n.Dependencies {
 		r := &n.Dependencies[i]
 		if r.Repo, e = canonical(r.Repo); e != nil {
@@ -110,6 +118,21 @@ func (n *node) read() error {
 		}
 	}
 	return nil
+}
+
+func validMount(m string) bool {
+	return m != "." && filepath.IsLocal(m) && filepath.Clean(m) == m &&
+		!strings.HasPrefix(m, "~") && !strings.ContainsAny(m, "=,\"\\\x00\r\n")
+}
+
+// mounts lists the mounts of every repository once, in a stable order.
+func mounts(order []*node) []string {
+	all := []string{}
+	for _, n := range order {
+		all = append(all, n.Mounts...)
+	}
+	slices.Sort(all)
+	return slices.Compact(all)
 }
 
 func git(dir string, args ...string) (string, error) {
