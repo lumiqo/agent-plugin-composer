@@ -37,6 +37,7 @@ func g(t *testing.T, dir string, args ...string) { t.Helper(); _, e := git(dir, 
 func fixture(t *testing.T) string {
 	d := t.TempDir()
 	t.Setenv("XDG_CACHE_HOME", d+"/cache")
+	t.Setenv("XDG_STATE_HOME", d+"/state")
 	t.Setenv("XDG_DATA_HOME", d+"/data")
 	t.Setenv("GIT_CONFIG_GLOBAL", d+"/config")
 	put(t, d, "config", fmt.Sprintf("[user]\n name = test\n email = test@example.org\n[url \"file://%s/\"]\n insteadOf = https://example.org/org/\n", d))
@@ -54,6 +55,36 @@ func repo(t *testing.T, d, name, manifest string) string {
 func commit(t *testing.T, dir string) { g(t, dir, "add", "."); g(t, dir, "commit", "-m", "test") }
 
 const rootID = "example.org/org/root"
+
+func TestInstallLockMigration(t *testing.T) {
+	d := fixture(t)
+	t.Setenv("HOME", d)
+	t.Setenv("XDG_STATE_HOME", "")
+	root := repo(t, d, "root", "")
+	put(t, root, "skills/x/SKILL.md", "original")
+	commit(t, root)
+	args := []string{"install", "--host", "--no-image", rootID}
+	must(t, run(args))
+	rel := "apc/locks/" + rootID + "/apc.lock"
+	state := d + "/.local/state/" + rel
+	legacy := d + "/cache/" + rel
+	original := read(t, state)
+	put(t, d+"/cache", rel, original)
+	must(t, os.Remove(state))
+	put(t, root, "skills/x/SKILL.md", "updated")
+	commit(t, root)
+
+	must(t, run(args))
+	if _, e := os.Stat(legacy); !os.IsNotExist(e) {
+		t.Fatalf("expected legacy lock to be removed, got %v", e)
+	}
+	put(t, d+"/cache", rel, "invalid stale lock")
+	must(t, os.RemoveAll(d+"/cache/apc/git"))
+	must(t, run(args))
+	if read(t, state) != original || read(t, d+"/data/apc/plugins/"+rootID+"/skills/x/SKILL.md") != "original" {
+		t.Fatal("install did not preserve the migrated pin")
+	}
+}
 
 func TestInstall(t *testing.T) {
 	d := fixture(t)
@@ -636,7 +667,7 @@ func TestLink(t *testing.T) {
 		t.Fatal("expected live files without another setup")
 	}
 	var l lock
-	must(t, json.Unmarshal([]byte(read(t, d+"/cache/apc/locks/"+rootID+"/apc.lock")), &l))
+	must(t, json.Unmarshal([]byte(read(t, d+"/state/apc/locks/"+rootID+"/apc.lock")), &l))
 	if l.Order[1] != (pin{Repo: cID, Ref: "v1.1.0"}) {
 		t.Fatal(l.Order)
 	}

@@ -46,7 +46,11 @@ func writeJSON(path string, v any) error {
 	if e != nil {
 		return e
 	}
-	if e = os.MkdirAll(filepath.Dir(path), 0755); e != nil {
+	return writeAtomic(path, append(b, '\n'))
+}
+
+func writeAtomic(path string, b []byte) error {
+	if e := os.MkdirAll(filepath.Dir(path), 0755); e != nil {
 		return e
 	}
 	f, e := os.CreateTemp(filepath.Dir(path), ".apc-*")
@@ -54,7 +58,7 @@ func writeJSON(path string, v any) error {
 		return e
 	}
 	defer os.Remove(f.Name())
-	_, e = f.Write(append(b, '\n'))
+	_, e = f.Write(b)
 	ce := f.Close()
 	if e != nil {
 		return e
@@ -275,6 +279,35 @@ func cacheHome() (string, error) {
 	}
 	cache = filepath.Join(cache, "apc")
 	return cache, os.MkdirAll(cache, 0755)
+}
+
+// installLockPath runs under lockCache. Cache and state may be on different
+// filesystems, so publish the complete lock before removing the old copy.
+func installLockPath(cache, id string) (string, error) {
+	state := os.Getenv("XDG_STATE_HOME")
+	if state == "" {
+		home, e := os.UserHomeDir()
+		if e != nil {
+			return "", e
+		}
+		state = filepath.Join(home, ".local/state")
+	}
+	path := filepath.Join(state, "apc", "locks", id, "apc.lock")
+	if _, e := os.Stat(path); !os.IsNotExist(e) {
+		return path, e
+	}
+	legacy := filepath.Join(cache, "locks", id, "apc.lock")
+	b, e := os.ReadFile(legacy)
+	if os.IsNotExist(e) {
+		return path, nil
+	}
+	if e != nil {
+		return "", e
+	}
+	if e = writeAtomic(path, b); e != nil {
+		return "", e
+	}
+	return path, os.Remove(legacy)
 }
 
 // lockCache serializes every command that touches the cache, installations or links.
@@ -548,7 +581,9 @@ func assemble(cmd string, args []string) error {
 		if !refName.MatchString(version) || strings.Contains(version, "..") {
 			return fmt.Errorf("invalid root version")
 		}
-		lockPath = filepath.Join(cache, "locks", id, "apc.lock")
+		if lockPath, e = installLockPath(cache, id); e != nil {
+			return e
+		}
 	} else {
 		if src, local, e = localRoot(flags.Arg(0)); e != nil {
 			return e
