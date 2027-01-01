@@ -38,8 +38,8 @@ func TestListImages(t *testing.T) {
 	t.Setenv("PATH", d+"/bin")
 	put(t, d, "bin/docker", `#!/bin/sh
 case "$*" in
- "image ls --quiet --no-trunc") echo "b a c a" ;;
- "image inspect a b c") /bin/cat <<'END'
+ "image ls --no-trunc --format {{.ID}} {{.Repository}}:{{.Tag}}") /bin/cat "`+d+`/ls" ;;
+ "image inspect "*) echo "$*" >> "`+d+`/inspect.log"; /bin/cat <<'END'
 [
  {"Id":"sha256:1234567890abcdef","RepoTags":["other:tag","custom:two"],"Created":"2026-01-02T00:00:00Z","Size":12345,"Config":{"Labels":{"org.lumiqot.agent-plugin.metadata":"{\"identity\":\"example.org/org/x\",\"commit\":\"abcdefghijklmnop\",\"skills\":[\"review\"],\"mounts\":[\".cache/x\"],\"mcpServers\":{\"x\":{}}}"}}},
  {"Id":"b","RepoTags":["apc/old:v1","ignored:latest","apc-local/old:v1"]},
@@ -50,6 +50,14 @@ END
  *) exit 1 ;;
 esac
 `)
+	const first = `b apc/old:v1
+sha256:1234567890abcdef other:tag
+c older:tag
+b ignored:latest
+sha256:1234567890abcdef custom:two
+b apc-local/old:v1
+`
+	put(t, d, "ls", first)
 	var rows []listing
 	must(t, json.Unmarshal([]byte(listOutput(t, "--json")), &rows))
 	if len(rows) != 5 || !rows[0].Missing || !rows[1].Missing || rows[2].Image != "custom:two" || rows[3].Image != "other:tag" || rows[4].Image != "older:tag" {
@@ -72,6 +80,23 @@ esac
 	}
 	if strings.Contains(table, "abcdefghijklmnop") || strings.Contains(table, "ignored:latest") {
 		t.Fatal(table)
+	}
+	const inspected = "image inspect b c sha256:1234567890abcdef\n"
+	if got := read(t, d+"/inspect.log"); got != inspected {
+		t.Fatal("known images were inspected again:", got)
+	}
+	// Removed images and moved tags show at once, still without inspecting.
+	put(t, d, "ls", "sha256:1234567890abcdef moved:tag\nc older:<none>\n")
+	must(t, json.Unmarshal([]byte(listOutput(t, "--json")), &rows))
+	if len(rows) != 2 || rows[0].Image != "moved:tag" || rows[1].Image != "<none>" || read(t, d+"/inspect.log") != inspected {
+		t.Fatal(rows)
+	}
+	// An unusable cache is rebuilt.
+	put(t, d, "ls", first)
+	put(t, d, "cache/apc/images-v1.json", "{broken")
+	must(t, json.Unmarshal([]byte(listOutput(t, "--json")), &rows))
+	if len(rows) != 5 || read(t, d+"/inspect.log") != inspected+inspected {
+		t.Fatal(rows)
 	}
 }
 

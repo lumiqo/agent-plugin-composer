@@ -50,19 +50,39 @@ func dockerImages(args ...string) ([]byte, error) {
 	return b, nil
 }
 
-func listImages(host bool) ([]listing, error) {
-	rows := []listing{}
-	b, e := dockerImages("ls", "--quiet", "--no-trunc")
-	if e != nil {
-		if !host {
-			return nil, e
+// imageInfo is what list needs from docker image inspect. An image ID names its
+// content, so a cached entry never goes stale. Tags do change and are not cached.
+type imageInfo struct {
+	Created  string  `json:"created"`
+	Size     int64   `json:"size"`
+	Metadata *string `json:"metadata,omitempty"` // the raw label; nil without one
+}
+
+// inspectImages returns the details of ids, asking Docker only for those the
+// cache does not hold. The cache is optional: failing to use it is not an error.
+func inspectImages(ids []string) (map[string]imageInfo, error) {
+	file := ""
+	cached := map[string]imageInfo{}
+	if dir, e := cacheHome(); e == nil {
+		file = filepath.Join(dir, "images-v1.json")
+		if b, e := os.ReadFile(file); e != nil || json.Unmarshal(b, &cached) != nil {
+			cached = map[string]imageInfo{}
 		}
-		fmt.Fprintln(os.Stderr, "warning: showing host installations only:", e)
-		return rows, nil
 	}
-	ids := strings.Fields(string(b))
-	slices.Sort(ids)
-	for batch := range slices.Chunk(slices.Compact(ids), 64) {
+	// Keep only images that still exist, so the file does not grow forever.
+	found := map[string]imageInfo{}
+	var missing []string
+	for _, id := range ids {
+		if info, ok := cached[id]; ok {
+			found[id] = info
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 {
+		return found, nil
+	}
+	for batch := range slices.Chunk(missing, 64) {
 		b, e := dockerImages(append([]string{"inspect"}, batch...)...)
 		if e != nil {
 			return nil, e
@@ -70,33 +90,97 @@ func listImages(host bool) ([]listing, error) {
 		var images []struct {
 			ID, Created string
 			Size        int64
-			RepoTags    []string
 			Config      struct{ Labels map[string]string }
 		}
 		if e = json.Unmarshal(b, &images); e != nil {
 			return nil, fmt.Errorf("docker image inspect: %w", e)
 		}
 		for _, img := range images {
-			label, ok := img.Config.Labels[metadataLabel]
-			var row listing
-			if ok {
-				if e = json.Unmarshal([]byte(label), &row.imageMetadata); e != nil || row.Identity == "" {
-					return nil, fmt.Errorf("invalid %s label on %s", metadataLabel, img.ID)
-				}
+			info := imageInfo{Created: img.Created, Size: img.Size}
+			if label, ok := img.Config.Labels[metadataLabel]; ok {
+				info.Metadata = &label
 			}
-			row.Missing = !ok
-			row.ID, row.Created, row.Size = img.ID, img.Created, &img.Size
-			row.date, _ = time.Parse(time.RFC3339, img.Created)
-			if ok && len(img.RepoTags) == 0 {
-				img.RepoTags = []string{"<none>"}
+			found[img.ID] = info
+		}
+	}
+	if file != "" {
+		saveImageCache(file, found)
+	}
+	return found, nil
+}
+
+// saveImageCache replaces the file atomically; concurrent runs may overwrite
+// each other, which only costs another inspection.
+func saveImageCache(file string, images map[string]imageInfo) {
+	b, e := json.Marshal(images)
+	if e != nil {
+		return
+	}
+	tmp, e := os.CreateTemp(filepath.Dir(file), ".images-*")
+	if e != nil {
+		return
+	}
+	defer os.Remove(tmp.Name())
+	_, e = tmp.Write(b)
+	if cmp.Or(e, tmp.Close()) == nil {
+		_ = os.Rename(tmp.Name(), file)
+	}
+}
+
+func listImages(host bool) ([]listing, error) {
+	rows := []listing{}
+	b, e := dockerImages("ls", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}")
+	if e != nil {
+		if !host {
+			return nil, e
+		}
+		fmt.Fprintln(os.Stderr, "warning: showing host installations only:", e)
+		return rows, nil
+	}
+	tags := map[string][]string{}
+	var ids []string
+	for line := range strings.Lines(string(b)) {
+		id, tag, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok {
+			continue
+		}
+		if _, seen := tags[id]; !seen {
+			ids = append(ids, id)
+			tags[id] = nil
+		}
+		// Untagged and digest-only images have no usable tag.
+		if !strings.HasSuffix(tag, ":<none>") && !slices.Contains(tags[id], tag) {
+			tags[id] = append(tags[id], tag)
+		}
+	}
+	slices.Sort(ids)
+	images, e := inspectImages(ids)
+	if e != nil {
+		return nil, e
+	}
+	for _, id := range ids {
+		info, ok := images[id]
+		if !ok {
+			return nil, fmt.Errorf("docker image inspect: no details for %s", id)
+		}
+		var row listing
+		row.Missing = info.Metadata == nil
+		if !row.Missing {
+			if e = json.Unmarshal([]byte(*info.Metadata), &row.imageMetadata); e != nil || row.Identity == "" {
+				return nil, fmt.Errorf("invalid %s label on %s", metadataLabel, id)
 			}
-			for _, tag := range img.RepoTags {
-				if !ok && !strings.HasPrefix(tag, "apc/") && !strings.HasPrefix(tag, "apc-local/") {
-					continue
-				}
-				row.Image = tag
-				rows = append(rows, row)
+			if len(tags[id]) == 0 {
+				tags[id] = []string{"<none>"}
 			}
+		}
+		row.ID, row.Created, row.Size = id, info.Created, &info.Size
+		row.date, _ = time.Parse(time.RFC3339, info.Created)
+		for _, tag := range tags[id] {
+			if row.Missing && !strings.HasPrefix(tag, "apc/") && !strings.HasPrefix(tag, "apc-local/") {
+				continue
+			}
+			row.Image = tag
+			rows = append(rows, row)
 		}
 	}
 	return rows, nil

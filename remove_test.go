@@ -27,8 +27,15 @@ func fakeDocker(t *testing.T) string {
 	t.Setenv("PATH", d+"/bin:/usr/bin:/bin")
 	put(t, d, "bin/docker", `#!/bin/sh
 case "$*" in
- "image ls --quiet --no-trunc") echo "a b c d" ;;
- "image inspect a b c d") /bin/cat <<'END'
+ "image ls --no-trunc --format {{.ID}} {{.Repository}}:{{.Tag}}") /bin/cat <<'END'
+sha256:aaaa1111 apc/example.org/org/x:new
+sha256:bbbb2222 apc/example.org/org/x:old
+sha256:bbbb2222 mine:tag
+sha256:cccc3333 other:tag
+sha256:dddd4444 <none>:<none>
+END
+ ;;
+ "image inspect "*) /bin/cat <<'END'
 [
  {"Id":"sha256:aaaa1111","RepoTags":["apc/example.org/org/x:new"],"Created":"2026-01-03T00:00:00Z","Size":1,"Config":{"Labels":{"org.lumiqot.agent-plugin.metadata":"{\"identity\":\"example.org/org/x\"}"}}},
  {"Id":"sha256:bbbb2222","RepoTags":["apc/example.org/org/x:old","mine:tag"],"Created":"2026-01-01T00:00:00Z","Size":1,"Config":{"Labels":{"org.lumiqot.agent-plugin.metadata":"{\"identity\":\"example.org/org/x\"}"}}},
@@ -83,7 +90,7 @@ func TestRemoveImages(t *testing.T) {
 
 func TestRemoveImageInUse(t *testing.T) {
 	d := fakeDocker(t)
-	put(t, d, "bin/docker", strings.Replace(read(t, d+"/bin/docker"), "apc/example.org/org/x:new", "busy:tag\",\"apc/example.org/org/x:new", 1))
+	put(t, d, "bin/docker", strings.Replace(read(t, d+"/bin/docker"), "sha256:aaaa1111 apc/example.org/org/x:new", "sha256:aaaa1111 busy:tag", 1))
 	// busy:tag is not apc-managed by name but carries the label, so it is removable.
 	_, e := removeOutput(t, "busy:tag")
 	if e == nil || !strings.Contains(e.Error(), "docker image rm busy:tag") {

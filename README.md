@@ -54,6 +54,8 @@ A program that runs plugins on behalf of someone else can use these flags with `
 
 `apc list` reads local Docker image labels and inspection data without contacting Git repositories. Each tag gets a row with the plugin identity, image name and tag, short image ID and commit, creation time, size in bytes and mounts. Untagged labeled images appear as `<none>`. Older `apc/` and `apc-local/` tags without the label appear as `(no metadata)`. Use `apc list --links` for the previous link listing.
 
+Inspection data is cached by image ID in `$XDG_CACHE_HOME/apc/images-v1.json`, so only new images are inspected. Which images and tags exist is always read from Docker. The file can be deleted at any time.
+
 `apc list --host` also finds installations under the default `plugins`, `builds` and `dev` directories. Add `--dest dir` to search another directory too. Versioned roots retain their hash suffix in the path. If Docker cannot list images, `--host` shows host installations alone with a warning. Without `--host` the command fails.
 
 `--json` returns an array sorted like the table, by identity and then newest first (using the installation marker time for hosts). An empty result is `[]`. Image objects contain the label fields (`identity`, `name`, `description`, `version`, `ref` and `harnesses` when known, `commit` when known, `skills`, `mcpServers`, `mounts`) plus `image`, full `id`, `created` and `size` in bytes. Legacy images have `"missingMetadata": true` in place of the label fields. Host objects contain `identity`, absolute `root` and, read from the installation, `name`, `description`, `version`, `ref` and `harnesses` when available. Images built before these fields existed simply lack them.
